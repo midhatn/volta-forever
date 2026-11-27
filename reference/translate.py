@@ -42,7 +42,7 @@ class Refused(Exception):
 
 class Item:
     """One instruction of the result."""
-    __slots__ = ('word', 'origin', 'first', 'changed', 'what', 'target', 'fix', 'd', 'late', 'then', 'also', 'says', 'borrows', 'covered', 'more_reads', 'more_writes', 'anew')
+    __slots__ = ('word', 'origin', 'first', 'changed', 'what', 'target', 'fix', 'd', 'late', 'then', 'also', 'says', 'wait_added', 'borrows', 'covered', 'more_reads', 'more_writes', 'anew')
 
     def __init__(self, word, origin, what, changed=True, first=False):
         self.word, self.origin, self.what, self.changed, self.first = word, origin, what, changed, first
@@ -50,6 +50,7 @@ class Item:
         self.then = None        # a scoreboard that the instruction after it waits for
         self.also = []          # others it waits for too (borrowed registers: `Function.translate`)
         self.says = False       # an instruction of the program made to say when it has read (the same)
+        self.wait_added = False # wait bit added by post-half group synchronization
         self.borrows = ()       # the borrowed registers that the sequence it is part of writes for the translation
         self.covered = False    # its result is waited for with that of a later instruction of its sequence
         self.anew = False       # of code for sm_80: the distances that the program had are not those Volta needs
@@ -84,7 +85,7 @@ MATRIX = ('ldsm__sImmOffset', 'ldsm__URsIR', 'hmma_x8_')      # Turing's matrix 
 MATRIX_SCRATCH = 8                 # the registers that the sequence of a matrix instruction computes into
 KEPT = 4                           # the registers of what a function with a product keeps of the lane (`Function.kept`)
 GATHERED = 4                       # the registers that keep the elements of B a product gathered (`Function.matrix_product`)
-AROUND = ('wait', 'save', 'restore', 'lane', 'kept', 'settled', 'to pairs', 'from pairs')   # what the translation puts around an instruction, which is not what the instruction became
+AROUND = ('wait', 'save', 'restore', 'lane', 'kept', 'settled', 'to pairs', 'from pairs', 'companion', 'companion: lane')   # what the translation puts around an instruction, which is not what the instruction became
 # Pairs of products on whole rows (pairing.py; docs/pairs.md): the values kept of the lane
 # for them, in the order of their registers; whether the rows of a matrix load are taken to be
 # aligned on 16 bytes (the policy of the program-text lowering: wide loads then); whether any of it is done.
@@ -578,6 +579,7 @@ class Function:
         self.product_count = sum(1 for d in self.src if d.c.name == 'hmma_x8_')
         self.scratch_need = MATRIX_SCRATCH if self.needs_lane else 0
         self.q = None                               # the plan of pairs on whole rows (`plan_pairs`)
+        self._plans = {}
         self.borrow = None                          # the registers of its own that the translation may take (`Borrowed`)
         self.entered_inside = False                 # set by `translate`: a symbol of another function points into it
         self.uniform = sorted(uniform - {63})
@@ -588,7 +590,10 @@ class Function:
     def plan_pairs(self, wanted=True, companions=True):
         """Decide which products are done as pairs on whole rows (pairing.py), or none of them;
         and whether their loads may take addresses from companions."""
-        self.q = pairing.plan(self, companions) if wanted and PAIRS and self.needs_lane and not self.entered_inside else None
+        key = (bool(wanted), bool(companions))
+        if key not in self._plans:
+            self._plans[key] = pairing.plan(self, companions) if wanted and PAIRS and self.needs_lane and not self.entered_inside else None
+        self.q = self._plans[key]
         sites = self.q.sites if self.q else {}
         # (A product that is not half of a pair is done as before, with what that keeps and gathers.)
         self.has_product = any(d.c.name == 'hmma_x8_' and i not in sites for i, d in enumerate(self.src))
@@ -1071,6 +1076,7 @@ class Function:
             item.d = mc.decode(70, item.word)
             if item.d is None:
                 raise Refused('the translation of the instruction at 0x%x (%s) is not an sm_70 instruction: %032x' % (16 * item.origin, self.src[item.origin].c.name, item.word))
+        self.wait_on_groups()
         self.return_addresses()
         self.schedule()
         self.check_lepc_pairs()
@@ -2220,13 +2226,27 @@ class Function:
         # two products of the program read, which may be other registers than their destinations,
         # or zero; the second goes on in place.)
         onto = to if site['half'] else tuple(255 if c is None else c + k for c in (site['cx'], site['cy']) for k in (0, 2))
-        for n in range(4):
-            word = mc.assemble('hmma__884_f32', size=0, dstfmt=1, srcfmt=1, step=n, satfinite=0, Rd=to[n], Ra=a, tnspA=0,
-                               Rb=b, tnspB=0 if site['transposed'] else 1, Rc=onto[n], **({'dst_wr_sb': SEQUENCE} if n == 3 else {}))
-            # (The program's waits and the wait for the products before: on the first step.)
-            item = Item(with_stall(word, 2) | ((wait | (1 << (WAIT + SEQUENCE))) if n == 0 else 0), i, 'half of a pair')
-            item.covered = n < 3
-            new.append(item)
+        if i in self.q.site_sb:
+            pair_sb = self.q.site_sb[i]
+            seq_wait = (1 << (WAIT + SEQUENCE)) if i in self.q.site_seq_wait else 0
+            reuse_ab = 3 << ((REUSE & -REUSE).bit_length() - 1)
+            for n in range(4):
+                word = mc.assemble('hmma__884_f32', size=0, dstfmt=1, srcfmt=1, step=n, satfinite=0, Rd=to[n], Ra=a, tnspA=0,
+                                   Rb=b, tnspB=0 if site['transposed'] else 1, Rc=onto[n], **({'dst_wr_sb': pair_sb} if n == 3 else {}))
+                # (As native ptxas -arch=sm_70 emits for HMMA.884.F32.F32: stall 2 ending the
+                # group (usched = 18), with Ra.reuse and Rb.reuse on steps 0 to 2.)
+                word |= (18 << USCHED) | (reuse_ab if n < 3 else 0)
+                item = Item(with_stall(word, 2, marks=(n < 3)) | ((wait | (1 << (WAIT + pair_sb)) | seq_wait) if n == 0 else 0), i, 'half of a pair')
+                item.covered = n < 3
+                new.append(item)
+        else:
+            for n in range(4):
+                word = mc.assemble('hmma__884_f32', size=0, dstfmt=1, srcfmt=1, step=n, satfinite=0, Rd=to[n], Ra=a, tnspA=0,
+                                   Rb=b, tnspB=0 if site['transposed'] else 1, Rc=onto[n], **({'dst_wr_sb': SEQUENCE} if n == 3 else {}))
+                # (The program's waits and the wait for the products before: on the first step.)
+                item = Item(with_stall(word, 2) | ((wait | (1 << (WAIT + SEQUENCE))) if n == 0 else 0), i, 'half of a pair')
+                item.covered = n < 3
+                new.append(item)
         # (What follows an instruction is as late after it as in the original: the four steps
         # take eight cycles, and the last one more when the original's stall was longer than that.)
         new[-1].word = with_stall(new[-1].word, max(2, stall_of(w) - 6))
@@ -2411,6 +2431,48 @@ class Function:
                          if 16 * it.origin == call_old and it.d is not None and it.d.c.name.startswith('call_rel')), None)
             if lepc is None or call is None or call != lepc + 1:
                 raise Refused('the LEPC at 0x%x and the call it gives the return address of are not adjacent after scheduling' % lepc_old)
+
+    STANDALONE_MATRIX_WHATS = ('group', 'neighbour', 'halves swapped', 'product', 'kept: low')
+
+    def wait_on_groups(self):
+        """When paired HMMA halves announce on group scoreboards in {0..3}, make non-half
+        entry waiters on SEQUENCE, standalone matrix sequences, and original HMMA waiters
+        wait on those group scoreboards too."""
+        items = self.items
+        group_mask = 0
+        for item in items:
+            if item.what == 'half of a pair':
+                sb = (item.word >> WRITE_BARRIER) & 7
+                if sb <= 3:
+                    group_mask |= 1 << sb
+        if not group_mask:
+            return
+        hmma_orig_sbs = 1 << SEQUENCE
+        if self.q is not None:
+            for site_i in self.q.sites:
+                w75 = self.src[site_i].word
+                wb = (w75 >> WRITE_BARRIER) & 7
+                if wb < 7:
+                    hmma_orig_sbs |= 1 << wb
+                rb = (w75 >> READ_BARRIER) & 7
+                if rb < 7:
+                    hmma_orig_sbs |= 1 << rb
+        idx = 0
+        while idx < len(items):
+            end = idx + 1
+            while end < len(items) and not items[end].first:
+                end += 1
+            grp = items[idx:end]
+            if not any(it.what == 'half of a pair' for it in grp):
+                entry_waits_seq = ((grp[0].word >> (WAIT + SEQUENCE)) & 1) != 0
+                has_standalone = any(it.what in self.STANDALONE_MATRIX_WHATS for it in grp)
+                orig_waits_hmma = (((self.src[grp[0].origin].word >> WAIT) & 63) & hmma_orig_sbs) != 0
+                if entry_waits_seq or has_standalone or orig_waits_hmma:
+                    added = group_mask & ~((grp[0].word >> WAIT) & 63)
+                    if added:
+                        grp[0].word |= added << WAIT
+                        grp[0].wait_added = True
+            idx = end
 
     def return_addresses(self):
         """A callee is told where to return by a number: the offset of the instruction after the call,
@@ -2647,7 +2709,7 @@ class Function:
                 if distance >= 2:
                     break
                 named = {(items[j].word >> WRITE_BARRIER) & 7, (items[j].word >> READ_BARRIER) & 7} - {7}
-                if (items[j].changed or items[k].changed or items[j].says) and any(mask >> s & 1 for s in named):
+                if (items[j].changed or items[k].changed or items[j].says or items[k].wait_added) and any(mask >> s & 1 for s in named):
                     # (On the instruction before the wait; before that one where it drains: an
                     # ERRBAR keeps its field, `delay`.)
                     m = k - 1
@@ -3060,17 +3122,34 @@ def translate(data, mc=None, listing=None, lives=None):
                 return out
             gave_up = []
             alone = len(fs) == 1 and indices[0] in entries
+            def has_companions():
+                if not pairing.COMPANIONS:
+                    return False
+                for f in fs:
+                    q = f._plans.get((True, True), f.q)
+                    if q and q.roots:
+                        return True
+                return False
+            def paired_at(level):
+                try:
+                    return attempt(True, True, level)
+                except Refused as why:
+                    if not has_companions():
+                        raise
+                    if os.environ.get('VF_PAIRS_SAY'):
+                        print('  without companions, %s: %s' % (fs[0].name[:50], why), file=sys.stderr)
+                    return attempt(True, False, level)
             def usual():
                 try:
                     if BORROW and alone:
                         try:
-                            return attempt(True, True, 2)
+                            return paired_at(2)
                         except Refused as why:
                             gave_up.append(str(why))
                             if os.environ.get('VF_PAIRS_SAY'):
                                 print('  without a borrowed pool, %s: %s' % (fs[0].name[:50], why), file=sys.stderr)
                             try:
-                                return attempt(True, True, 1)
+                                return paired_at(1)
                             except Refused as why:
                                 gave_up.append(str(why))
                                 if os.environ.get('VF_PAIRS_SAY'):
@@ -3083,7 +3162,7 @@ def translate(data, mc=None, listing=None, lives=None):
                     if not any(f.q for f in fs):
                         raise
                     try:
-                        if not any(f.q.roots for f in fs if f.q):
+                        if not has_companions():
                             raise
                         if os.environ.get('VF_PAIRS_SAY'):
                             print('  without companions, %s: %s' % (fs[0].name[:50], why), file=sys.stderr)
@@ -3100,7 +3179,7 @@ def translate(data, mc=None, listing=None, lives=None):
                     if not any(f.q for f in fs):
                         raise
                     try:
-                        if not any(f.q.roots for f in fs if f.q):
+                        if not has_companions():
                             raise
                         return attempt(True, False)
                     except Refused:
@@ -3120,7 +3199,7 @@ def translate(data, mc=None, listing=None, lives=None):
                     done = usual()
             elif BORROW in (7, 9) and alone:
                 # What 6 does, and a function with products may be translated at level 3.
-                # The chain: plain; levels 1, 2; level 3 with room and with products.
+                # The chain: plain; levels 1, 2 (with then without companions); level 3 with room and with products.
                 way = plain
                 try:
                     done = way()
@@ -3129,7 +3208,11 @@ def translate(data, mc=None, listing=None, lives=None):
                         raise
                     gave_up.append(str(why))
                     done = None
-                    for way in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2), lambda: attempt(False, False, 3)):
+                    steps = [(True, True, 1), (True, False, 1), (True, True, 2), (True, False, 2), (False, False, 3)]
+                    for do_p, do_c, bl in steps:
+                        if do_p and not do_c and not has_companions():
+                            continue
+                        way = lambda do_p=do_p, do_c=do_c, bl=bl: attempt(do_p, do_c, bl)
                         try:
                             done = way()
                             break
@@ -3145,10 +3228,13 @@ def translate(data, mc=None, listing=None, lives=None):
                     limit = graph_register_budget(f.registers, info.data if info is not None else b'')
                     if done[indices[0]][2] > limit and not relocations.get(indices[0]) and not f.tables:
                         top = max(0, limit - 3 - f.save_slots)
-                        for bounded in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2),
-                                        lambda: attempt(False, False, 3, top)):
+                        steps = [(True, False, 0, None), (True, True, 1, None), (True, False, 1, None),
+                                 (True, True, 2, None), (True, False, 2, None), (False, False, 3, top)]
+                        for do_p, do_c, bl, bnd in steps:
+                            if do_p and not do_c and not has_companions():
+                                continue
                             try:
-                                candidate = bounded()
+                                candidate = attempt(do_p, do_c, bl, bnd)
                             except Refused:
                                 continue
                             if candidate[indices[0]][2] <= limit:
@@ -3174,9 +3260,12 @@ def translate(data, mc=None, listing=None, lives=None):
                         raise
                     gave_up.append(str(why))
                     done = None
-                    for way in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2), lambda: attempt(False, False, 3)):
+                    steps = [(True, True, 1), (True, False, 1), (True, True, 2), (True, False, 2), (False, False, 3)]
+                    for do_p, do_c, bl in steps:
+                        if do_p and not do_c and not has_companions():
+                            continue
                         try:
-                            done = way()
+                            done = attempt(do_p, do_c, bl)
                             break
                         except Refused as also:
                             gave_up.append(str(also))
@@ -3194,26 +3283,41 @@ def translate(data, mc=None, listing=None, lives=None):
                 # that stays within the budget, or else the one that takes the fewest.
                 f = fs[0]
                 budget = min(max((f.registers + 7) // 8 * 8, 32), 255)
-                ways = [(0, plain), (1, lambda: attempt(True, True, 1)), (2, lambda: attempt(True, True, 2)),
-                        (3, lambda: attempt(False, False, 3, budget - 3 - f.save_slots))]
-                best, first_why = None, None
-                for level, way in ways:
+                ways = [
+                    (0, True, True, None),
+                    (0, True, False, None),
+                    (0, False, False, None),
+                    (1, True, True, None),
+                    (1, True, False, None),
+                    (2, True, True, None),
+                    (2, True, False, None),
+                    (3, False, False, budget - 3 - f.save_slots),
+                ]
+                best, first_why, level0_paired_ok = None, None, False
+                for level, do_p, do_c, top_b in ways:
+                    if level == 0 and not do_p and (level0_paired_ok or not any(fn._plans.get((True, True), fn.q) for fn in fs)):
+                        continue
+                    if level < 3 and do_p and not do_c and not has_companions():
+                        continue
                     try:
-                        done = way()
+                        done = attempt(do_p, do_c, level, top_b)
                     except Refused as why:
                         gave_up.append(str(why))
                         first_why = first_why or why
                         continue
+                    if level == 0 and do_p:
+                        level0_paired_ok = True
                     count = max(r[2] for r in done.values())
                     if count <= budget:
-                        best = (count, level, way, True)
+                        best = (count, level, (do_p, do_c, level, top_b), True)
                         break
                     if best is None or count < best[0]:
-                        best = (count, level, way, False)
+                        best = (count, level, (do_p, do_c, level, top_b), False)
                 if best is None:
                     raise first_why
                 if not best[3]:
-                    done = best[2]()            # (again: the function is left as its last attempt made it)
+                    do_p, do_c, bl, tb = best[2]
+                    done = attempt(do_p, do_c, bl, tb)  # (again: the function is left as its last attempt made it)
                 if os.environ.get('VF_BORROW_SAY'):
                     print('  budget\t%s\t%d\t%d\t%d\tlevel %d\t%s' % (f.name, f.registers, best[0], budget, best[1], 'within' if best[3] else 'over'), file=sys.stderr)
             elif BORROW == 3 and alone:
@@ -3254,12 +3358,22 @@ def translate(data, mc=None, listing=None, lives=None):
             if required and max(r[2] for r in done.values()) > min(required)[0]:
                 limit, threads = min(required)
                 fitted = None
-                if BORROW and alone:
+                if has_companions():
+                    try:
+                        candidate = attempt(True, False, 0)
+                        if max(r[2] for r in candidate.values()) <= limit:
+                            fitted = candidate
+                    except Refused:
+                        pass
+                if fitted is None and BORROW and alone:
                     top = max(0, limit - 3 - fs[0].save_slots)
-                    for bounded in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2),
-                                    lambda: attempt(False, False, 3, top)):
+                    steps = [(True, True, 1, None), (True, False, 1, None),
+                             (True, True, 2, None), (True, False, 2, None), (False, False, 3, top)]
+                    for do_p, do_c, bl, bnd in steps:
+                        if do_p and not do_c and not has_companions():
+                            continue
                         try:
-                            candidate = bounded()
+                            candidate = attempt(do_p, do_c, bl, bnd)
                         except Refused:
                             continue
                         if max(r[2] for r in candidate.values()) <= limit:

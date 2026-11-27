@@ -429,7 +429,7 @@ pub(super) fn schedule(items: &mut Vec<Item>, targets: &[u64]) -> Result<(), Ref
                 (items[j].word >> WRITE_BARRIER) & 7,
                 (items[j].word >> READ_BARRIER) & 7,
             ];
-            if (items[j].changed || items[k].changed || items[j].says)
+            if (items[j].changed || items[k].changed || items[j].says || items[k].wait_added)
                 && named.iter().any(|&s| s != 7 && (mask >> s) & 1 != 0)
             {
                 // (On the instruction before the wait; before that one where it drains: an

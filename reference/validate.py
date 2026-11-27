@@ -4758,7 +4758,7 @@ def main():
                     halves.append((old, to[0], to[2], int(steps[0].group(3)), int(steps[0].group(4)), steps[0].group(5) == 'ROW',
                                    int(m.group(2)), int(m.group(3)), int(m.group(1)), (words[3] >> WRITE_BARRIER) & 7,
                                    onto[0], onto[2], None if m.group(4) == 'RZ' else int(m.group(4)[1:]),
-                                   (words[0] >> WAIT) & 63, step_reads, step_writes, step_ab_reads))
+                                   (words[0] >> WAIT) & 63, step_reads, step_writes, step_ab_reads, span[-1]))
                     for k, what in halves_schedule(words):
                         problems.append('%s+0x%x (from 0x%x): %s: %s' % (name[:40], span[k], old, what, tb[span[k] // 16]))
                     kinds['(pairs) products done as halves of pairs'] += 1
@@ -5347,12 +5347,130 @@ def main():
             # something else). The shuffles say on a scoreboard when they are done
             # and what follows them waits for it.
             boards = {half[9] for half in halves}
-            if len(boards) > 1:
-                problems.append('%s: the halves of pairs do not all say on one scoreboard when their result is there' % name[:40])
-            board = next(iter(boards)) if len(boards) == 1 else None
-            for old, (role, destination, where, also, arrive, _) in row_loads.items():
-                if arrive and arrive != {board}:
-                    problems.append('%s (from 0x%x): a whole-row load whose program\'s load named no scoreboard does not say its rows are there where the halves of pairs wait' % (name[:40], old))
+            grouped = bool(boards) and boards <= {0, 1, 2, 3}
+            if not grouped:
+                if len(boards) > 1:
+                    problems.append('%s: the halves of pairs do not all say on one scoreboard when their result is there' % name[:40])
+                board = next(iter(boards)) if len(boards) == 1 else None
+                for old, (role, destination, where, also, arrive, _) in row_loads.items():
+                    if arrive and arrive != {board}:
+                        problems.append('%s (from 0x%x): a whole-row load whose program\'s load named no scoreboard does not say its rows are there where the halves of pairs wait' % (name[:40], old))
+            else:
+                # Independent CFG check for grouped scoreboards in {0..3}:
+                # Check A: After each half on scoreboard sb, nothing along an unwaited path may
+                #          read its step_writes or write its step_reads | step_writes (or call outside).
+                # Check B: Non-half standalone matrix sequences, entry SEQUENCE waiters, and
+                #          original HMMA/SEQUENCE waiters must wait on active group scoreboards in {0..3}.
+                n_g = len(tb)
+                words_g = [int.from_bytes(code[16 * kk:16 * kk + 16], 'little') for kk in range(n_g)]
+                dec_g = [mc.decode(70, w) for w in words_g]
+                succ_g, calls_g, anywhere_g = [[] for _ in range(n_g)], {}, []
+                tables_g = {}
+                for at, tbl_targets in tables.get(name, {}).items():
+                    for nn, _ in by_origin.get(at, ()):
+                        if bodies70[nn // 16].startswith(('BRX', 'JMX')):
+                            tables_g[nn] = [new_of[t] for t in tbl_targets if t in new_of]
+                starts_g = set(new_of.values())
+                for kk, body in enumerate(bodies70):
+                    at_k = 16 * kk
+                    if body.startswith('CALL'):
+                        mm = HEX.search(body)
+                        tgt = int(mm.group(0), 16) if body.startswith('CALL.REL') and mm else None
+                        calls_g[kk] = tgt // 16 if tgt is not None and tgt % 16 == 0 and 0 <= tgt < 16 * n_g else None
+                        if calls_g[kk] is not None:
+                            succ_g[kk].append(calls_g[kk])
+                        if kk + 1 < n_g:
+                            succ_g[kk].append(kk + 1)
+                        continue
+                    alw = not (tb[kk] or '').startswith('@') and (re.match(r'(BRA|JMP) 0x', body) or body.startswith(('EXIT', 'RET', 'BRX', 'JMX')))
+                    alw = alw and not SECOND_PREDICATE.match(body)
+                    if not alw and kk + 1 < n_g:
+                        succ_g[kk].append(kk + 1)
+                    if body.startswith(('BRX', 'JMX')):
+                        if at_k in tables_g:
+                            succ_g[kk] += [t // 16 for t in tables_g[at_k] if 0 <= t < 16 * n_g]
+                        else:
+                            anywhere_g.append(kk)
+                    elif body.startswith('RET'):
+                        pass
+                    elif body.startswith(JUMPS):
+                        mm = HEX.search(body)
+                        if mm and int(mm.group(0), 16) < 16 * n_g:
+                            succ_g[kk].append(int(mm.group(0), 16) // 16)
+                for kk in anywhere_g:
+                    succ_g[kk] += [s_off // 16 for s_off in sorted(starts_g) if 0 <= s_off < 16 * n_g]
+                for h in halves:
+                    h_old, h_sb, h_reads, h_writes, h_step3 = h[0], h[9], h[14], h[15], h[17]
+                    idx3 = h_step3 // 16
+                    seen_g, work_g = set(), list(succ_g[idx3])
+                    while work_g:
+                        uu = work_g.pop()
+                        if uu in seen_g:
+                            continue
+                        seen_g.add(uu)
+                        if ((words_g[uu] >> WAIT) & 63) >> h_sb & 1:
+                            continue
+                        du = dec_g[uu]
+                        if du is None:
+                            problems.append('%s+0x%x (from 0x%x): undecoded instruction before a wait on scoreboard %d for half of a pair' % (name[:40], 16 * uu, h_old, h_sb))
+                            break
+                        if du.mnemonic == 'DEPBAR':
+                            continue
+                        if uu in calls_g and calls_g[uu] is None:
+                            problems.append('%s+0x%x (from 0x%x): calls outside the code before a wait on scoreboard %d for half of a pair' % (name[:40], 16 * uu, h_old, h_sb))
+                            break
+                        ur = {rr for ll, rr, *_ in du.reads if ll == 'R' and rr != 255}
+                        uw = {rr for ll, rr in du.writes if ll == 'R' and rr != 255}
+                        bad_r = sorted(ur & h_writes)
+                        bad_w = sorted(uw & (h_reads | h_writes))
+                        if bad_r:
+                            problems.append('%s+0x%x (from 0x%x): reads R%d written by half of a pair at 0x%x on scoreboard %d before waiting for it' % (name[:40], 16 * uu, h_old, bad_r[0], h_old, h_sb))
+                            break
+                        if bad_w:
+                            problems.append('%s+0x%x (from 0x%x): writes R%d read or written by half of a pair at 0x%x on scoreboard %d before waiting for it' % (name[:40], 16 * uu, h_old, bad_w[0], h_old, h_sb))
+                            break
+                        for nxt in succ_g[uu]:
+                            if nxt not in seen_g:
+                                work_g.append(nxt)
+                gen_sb_g = [0] * n_g
+                for h in halves:
+                    gen_sb_g[h[17] // 16] |= 1 << h[9]
+                active_g = [0] * n_g
+                reached_g = {0} if n_g > 0 else set()
+                work_b = [0] if n_g > 0 else []
+                while work_b:
+                    uu = work_b.pop()
+                    wmask = (words_g[uu] >> WAIT) & 63
+                    out_b = 0 if (dec_g[uu] is not None and dec_g[uu].mnemonic == 'DEPBAR') else ((active_g[uu] & ~wmask) | gen_sb_g[uu])
+                    for nxt in succ_g[uu]:
+                        if nxt not in reached_g or (active_g[nxt] | out_b) != active_g[nxt]:
+                            active_g[nxt] |= out_b
+                            reached_g.add(nxt)
+                            work_b.append(nxt)
+                orig_hmma_sbs = 1 << 5
+                for h in halves:
+                    w75_h = int.from_bytes(a.data[h[0]:h[0] + 16], 'little')
+                    wb_h, rb_h = (w75_h >> WRITE_BARRIER) & 7, (w75_h >> READ_BARRIER) & 7
+                    if wb_h < 7:
+                        orig_hmma_sbs |= 1 << wb_h
+                    if rb_h < 7:
+                        orig_hmma_sbs |= 1 << rb_h
+                must_wait_u = set()
+                for o_off, o_parts in by_origin.items():
+                    if not o_parts or any(ww == 'half of a pair' for _, ww in o_parts):
+                        continue
+                    entry_u = o_parts[0][0] // 16
+                    w75_o = int.from_bytes(a.data[o_off:o_off + 16], 'little')
+                    standalone_m = any(ww in ('group', 'neighbour', 'halves swapped', 'product', 'kept: low') for _, ww in o_parts)
+                    entry_seq_w = ((words_g[entry_u] >> (WAIT + 5)) & 1) != 0
+                    orig_hmma_w = (((w75_o >> WAIT) & 63) & orig_hmma_sbs) != 0
+                    if standalone_m or entry_seq_w or orig_hmma_w:
+                        must_wait_u.add(entry_u)
+                for uu in sorted(must_wait_u & reached_g):
+                    wmask = (words_g[uu] >> WAIT) & 63
+                    missing = active_g[uu] & ~wmask
+                    if missing:
+                        problems.append('%s+0x%x: does not wait for active group scoreboard(s) %s' % (name[:40], 16 * uu, sorted(sb for sb in range(4) if (missing >> sb) & 1)))
             # Besides, from the decoded steps of the halves (pull request #23), checked whatever the
             # two rules above find: the halves that interfere (one writes a register that the other
             # reads or writes, by what each of its four HMMA.884 steps reads and writes, not by the
@@ -5511,7 +5629,7 @@ def main():
                 same = [d for d, other in by_destination.items() if {r for q, r in other.items() if r > highest} & {r for q, r in where.items() if r > highest}]
                 plan['share'][destination] = min(same) if same else destination
             reads_of = {}
-            for old, x, y, a_reg, b_reg, by_rows, ra, rb, rd, said, cx, cy, rc, step0_wait, _, _, _ in halves:
+            for old, x, y, a_reg, b_reg, by_rows, ra, rb, rd, said, cx, cy, rc, step0_wait, _, _, _, _ in halves:
                 reads_of[old // 16] = (rd, rc, cx, cy)
                 # (Destinations are multiples of four: the one of an operand register is known.)
                 found, da, db = None, ra - ra % 4, rb - rb % 4

@@ -73,7 +73,7 @@ passes = [('default', [x for x in c.CONTROLS if x != 'as it is' and x not in c.C
           ('8', c.FRAME_CONTROLS + c.PRODUCT_L3_CONTROLS + ['unguarded', 'lanes', 'lane_unread', 'unwaited', 'unordered', 'soon']),
           ('5', c.ROOM_CONTROLS + c.FRAME_CONTROLS),
           ('3', c.BASE_CONTROLS),
-          ('companions', c.COMPANION_CONTROLS)]
+          ('companions', c.COMPANION_CONTROLS + [x for x in c.PAIR_CONTROLS if x != 'halfgroups'])]
 for name, controls in passes:
     print(name, 'as-it-is')
 for name, controls in passes:

@@ -39,6 +39,7 @@ pub(super) fn translate_function(
     q: Option<&crate::pairing::Plan>,
     rows_at: HashMap<u32, u32>,
     kept_rows: HashMap<&'static str, u32>,
+    comp_at: HashMap<u32, u32>,
     aligned_rows: bool,
     has_product_non_pair: bool,
     hold_at: &HashMap<u32, u32>,
@@ -72,6 +73,7 @@ pub(super) fn translate_function(
         q,
         rows_at,
         kept_rows,
+        comp_at,
         rows_n,
         aligned_rows,
         hold_at,
@@ -340,6 +342,7 @@ pub(super) fn translate_function(
             around.push(ctx.given_back(k, p, i)?);
         }
         // The accumulators of pairs brought to the state the instruction, or what follows it, takes them in.
+        // Then the companions of address registers, made where the plan has them.
         if let Some(plan) = ctx.q {
             let before = ctx.converted(i, &plan.before)?;
             let after = ctx.converted(i, &plan.after)?;
@@ -347,6 +350,12 @@ pub(super) fn translate_function(
                 around.splice(0..0, before);
             }
             around.extend(after);
+            let comp_before = ctx.accompanied(i, &plan.made_before)?;
+            let comp_after = ctx.accompanied(i, &plan.made_after)?;
+            if !comp_before.is_empty() {
+                around.splice(0..0, comp_before);
+            }
+            around.extend(comp_after);
         }
         // The lane read is the first item of instruction 0: offset 0 stays where it was (a return
         // within the section counts from there), and a branch to offset 0 reads the lane again.
@@ -592,6 +601,11 @@ pub(super) fn translate_function(
         });
     }
 
+    // When paired HMMA halves announce on group scoreboards in `{0..=3}`, non-half instructions
+    // waiting on `SEQUENCE` (at slice entry), standalone matrix sequences, and original HMMA waiters
+    // also wait on those group scoreboards before proceeding.
+    wait_on_groups(&mut items, fd, ctx.q);
+
     let (relocate, lepc_pairs) = return_addresses(&mut items, &targets, fd)?;
     schedule(&mut items, &targets)?;
     super::return_addr::lepc_pairs_adjacent(&items, &lepc_pairs)?;
@@ -766,4 +780,58 @@ pub(super) fn follow(fd: &FuncData, tr: &TransResult, list: &[Relocation]) -> Re
         }
     }
     Ok(moved)
+}
+
+const STANDALONE_MATRIX_WHATS: &[&str] = &["group", "neighbour", "halves swapped", "product", "kept: low"];
+
+fn wait_on_groups(items: &mut [Item], fd: &FuncData, q: Option<&crate::pairing::Plan>) {
+    let mut group_mask: u8 = 0;
+    for item in items.iter() {
+        if item.what == "half of a pair" {
+            let sb = ((item.word >> WRITE_BARRIER) & 7) as u32;
+            if sb <= 3 {
+                group_mask |= 1u8 << sb;
+            }
+        }
+    }
+    if group_mask == 0 {
+        return;
+    }
+    let mut hmma_orig_sbs: u8 = 1u8 << SEQUENCE;
+    if let Some(plan) = q {
+        for &site_i in plan.sites.keys() {
+            let w75 = fd.src[site_i].word;
+            let wb = ((w75 >> WRITE_BARRIER) & 7) as u32;
+            if wb < 7 {
+                hmma_orig_sbs |= 1u8 << wb;
+            }
+            let rb = ((w75 >> READ_BARRIER) & 7) as u32;
+            if rb < 7 {
+                hmma_orig_sbs |= 1u8 << rb;
+            }
+        }
+    }
+    let mut idx = 0;
+    while idx < items.len() {
+        let mut end = idx + 1;
+        while end < items.len() && !items[end].first {
+            end += 1;
+        }
+        let slice = &mut items[idx..end];
+        let has_half = slice.iter().any(|it| it.what == "half of a pair");
+        if !has_half {
+            let entry_waits_seq = ((slice[0].word >> (WAIT + SEQUENCE)) & 1) != 0;
+            let has_standalone_matrix = slice.iter().any(|it| STANDALONE_MATRIX_WHATS.contains(&it.what));
+            let orig_waits_hmma = ((((fd.src[slice[0].origin].word >> WAIT) & 63) as u8) & hmma_orig_sbs) != 0;
+            if entry_waits_seq || has_standalone_matrix || orig_waits_hmma {
+                let existing = ((slice[0].word >> WAIT) & 63) as u8;
+                let added = group_mask & !existing;
+                if added != 0 {
+                    slice[0].word |= u128::from(added) << WAIT;
+                    slice[0].wait_added = true;
+                }
+            }
+        }
+        idx = end;
+    }
 }

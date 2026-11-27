@@ -157,7 +157,18 @@ on its first step. Where the two rules before hold, these find nothing more: the
 still hold if halves were put on several scoreboards, which those two do not allow. The control
 `halfgroups` (section 3) puts pairs that do not interfere on two scoreboards: the first rule
 objects, these do not; `halfsource` splits two pairs that interfere only through the
-accumulators that one of them reads: both object.
+accumulators that one of them reads: both object. Under `VF_COMPANIONS=1`, when every half of
+a pair uses a group scoreboard in `0..=3` (`grouped`), the strict one-scoreboard and arrive-load
+rules no longer fit the per-group schedule, while the interfering-halves and conditional
+arrive-load checks stay active; in addition, the validator verifies on the translated control-flow
+graph (a) that from each half's `STEP3` until a wait on that group's scoreboard (or `DEPBAR`),
+no reachable instruction reads a register the half writes or writes a register the half reads or
+writes, nor reaches an undecoded instruction or external `CALL`, and (b) by forward 4-bit
+dataflow over `{0..3}` that every reachable non-half slice entry waiting on scoreboard 5,
+belonging to a standalone matrix sequence (`group`, `neighbour`, `halves swapped`, `product`,
+`kept: low`), or whose original instruction waited on scoreboard 5 or an HMMA scoreboard waits on
+all active group scoreboards (`halfgroup_unwaited`, section 3). When any half uses a scoreboard
+outside `0..=3`, `main`'s strict rules remain active so `halfgroups` still objects.
 
 A mark of register reuse on an instruction that the translation makes (not one of the program's
 kept as it is, on ordinary registers or without its cache hint, nor a selection, which keep the
@@ -165,7 +176,7 @@ marks of the original) names a register, which that instruction does not write a
 instruction reads in the same operand. Marks without the stall bit that makes them marks name a
 batch, which the rule of batches objects to ("The schedule").
 
-Companions (`docs/pairs.md`, section 12), which the Python reference makes with
+Companions (`docs/pairs.md`, section 12), which both the Rust translator and the Python reference make with
 `VF_COMPANIONS=1` only: their lane offsets and shuffles come after the instruction that does
 nothing and waits for every scoreboard fifteen cycles, before conversions; the register of a
 companion is apart from every other register of the translation, and nothing but its making
@@ -494,7 +505,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 140
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 141
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -503,8 +514,8 @@ one in a process of its own, in six passes: at the default; with every function 
 registers (`VF_BORROW=1`); with every kernel at level 3 (`VF_BORROW=8`); with room made
 (`VF_BORROW=5`, the setting of the second translation); with every frame addressed from
 its top, which a register is loaded with (`VF_BORROW=3`), for the two controls on that
-register; and with companion address hoisting on (`VF_COMPANIONS=1`), for the four companion
-controls. In each pass the translation as it is is validated first. On 39 cubins (the 16 test
+register; and with companions and per-group HMMA scoreboards on (`VF_COMPANIONS=1`), for the
+five companion controls and the pair controls other than `halfgroups`. In each pass the translation as it is is validated first. On 39 cubins (the 16 test
 cubins of `tests/kernels`, 17 of PyTorch's and 6 of the held-out corpus, chosen for having what
 the controls need), 2026-11-23:
 
@@ -572,6 +583,16 @@ translations that the 128 earlier controls which change something made, it objec
 and the validator now to the same 2,339. (It also objected to the four translations as they are
 in the pass of companions, whose companions it did not know: "not a way of rewriting that this
 checks".)
+
+Pull request #24 adds `halfgroup_unwaited` (141 controls in six passes), applies the grouped
+CFG/dataflow checks when halves use per-group scoreboards `0..=3`, and runs the pair controls
+(except `halfgroups`) in the `companions` pass alongside the five companion controls: on the
+30 checked-in test cubins, 103 controls change a translation and object in every cubin changed
+(0 holes); across 46 cubins (those 30 plus 16 from PyTorch's sm_75 library), `companions.as-it-is`
+has 0 problems, all five companion controls object everywhere they change a translation (`2 of 2`
+for companion hoisting controls; `3 of 3` for `halfgroup_unwaited`, catching 66, 5, and 51 problems
+in `k_pairs`, `k_groups`, and `0448`), and all 18 non-grouped pair controls object in every cubin
+they change in both `default` and `companions` (`3 of 3`; `inplace`: `1 of 1`).
 
 A control may change a translation that stays right, and is then rightly not objected to there:
 `alive_home` moves every home to the next register, which may be free too; `short_home` leaves
@@ -674,14 +695,15 @@ control was written for: a fault often breaks more than one rule.)
 | `halfgroups` | The halves of pairs that do not interfere with a function's first pair (no register that one writes is read or written by the other) say on another scoreboard than it, and still wait for the sequence scoreboard: the rule of one scoreboard objects, the checks derived from the steps do not | default: 5 of 5 (the checks derived from the steps alone: 0 of 5) |
 | `halfsource` | In the ORIGINAL, the first product of a later pair adds to what the first product of the first pair wrote, and that program is translated as it is; the halves of the pair whose first half reads what the other pair writes, and writes nothing of it, say on another scoreboard and do not wait for the sequence scoreboard: two pairs that interfere only through a source register | default: 5 of 5, the derived check of groups among the objections in each |
 
-**Companions (4)**, in the pass with `VF_COMPANIONS=1` (pull request #23)
+**Companions (5)**, in the pass with `VF_COMPANIONS=1` (pull requests #23 and #24)
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
-| `compnotsettled` | The instruction before companions stalls 2 cycles, not 15 | companions: 4 of 4 |
-| `compbadlane` | A companion's lane offset, or the clamp of its shuffle, is another | companions: 4 of 4 |
-| `compdrop` | The first place that makes companions leaves them out | companions: 4 of 4 |
-| `compnonwhole` | A companion is also made at a place that is reached and is not whole: every companion still stands, so only the checker of plans can object (0 problems before its rule on whole places) | companions: 4 of 4 |
+| `compnotsettled` | The instruction before companions stalls 2 cycles, not 15 | companions: 4 of 4 (2 of 2 on 46-cubin PR #24 run) |
+| `compbadlane` | A companion's lane offset, or the clamp of its shuffle, is another | companions: 4 of 4 (2 of 2 on 46-cubin PR #24 run) |
+| `compdrop` | The first place that makes companions leaves them out | companions: 4 of 4 (2 of 2 on 46-cubin PR #24 run) |
+| `compnonwhole` | A companion is also made at a place that is reached and is not whole: every companion still stands, so only the checker of plans can object (0 problems before its rule on whole places) | companions: 4 of 4 (2 of 2 on 46-cubin PR #24 run) |
+| `halfgroup_unwaited` | Drops `wait_on_groups` when halves use per-group scoreboards `0..=3`, leaving later scoreboard-5 / HMMA-synced or standalone matrix slices without waits on active group scoreboards (pull request #24) | companions: 3 of 3 (`k_pairs`, `k_groups`, `0448`) |
 
 **Borrowed registers (10)**
 

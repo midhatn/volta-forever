@@ -188,6 +188,9 @@ With companions (VF_COMPANIONS=1: address shuffles hoisted out of loops, docs/pa
     compnonwhole
                 a companion is also made at a reachable non-whole place (every companion still
                 stands, so only qcheck.py's whole-place rule objects)
+    halfgroup_unwaited
+                under VF_COMPANIONS=1, non-half entry waiters on SEQUENCE, standalone matrix
+                sequences, and original HMMA waiters do not wait on the active group scoreboards 0..3
 
 With a predicate that the program writes late (a comparison of doubles, an instruction of a late
 kind: docs/translator.md, "Predicates written late"; the translator takes such a predicate only
@@ -572,8 +575,8 @@ def sourced(mc, data, listing):
 
 def patched(control):
     """{method name: replacement} for `control`."""
-    stand_ins, liveness, late, schedule, return_addresses = (
-        Function.stand_ins, Function.liveness, Function.late, Function.schedule, Function.return_addresses)
+    stand_ins, liveness, late, wait_on_groups, schedule, return_addresses = (
+        Function.stand_ins, Function.liveness, Function.late, Function.wait_on_groups, Function.schedule, Function.return_addresses)
     matrix_load, matrix_product, kept = Function.matrix_load, Function.matrix_product, Function.kept
     kept_for_rows, whole_rows, half_of_pair, converted, accompanied = (
         Function.kept_for_rows, Function.whole_rows, Function.half_of_pair, Function.converted, Function.accompanied)
@@ -1149,6 +1152,10 @@ def patched(control):
             SOURCED.append(i)
         return new
 
+    def halfgroup_unwaited(self):
+        """Drop post-half waits on group scoreboards 0..3 (control for grouped scoreboards)."""
+        pass
+
     def compnotsettled(self, i, plan):
         new = accompanied(self, i, plan)
         if new:
@@ -1396,6 +1403,7 @@ def patched(control):
         'compbadlane': {'accompanied': compbadlane},
         'compdrop': {'accompanied': compdrop},
         'compnonwhole': {'accompanied': compnonwhole},
+        'halfgroup_unwaited': {'wait_on_groups': halfgroup_unwaited},
         'slowno': {},
         'slowshort': {},
         'slownowait': {},
@@ -1850,7 +1858,7 @@ PAIR_CONTROLS = ['rowlane', 'otherrow', 'rowwait', 'rowread', 'halfswap', 'halfk
                  'halfsplit', 'halfnoarrive', 'halfreuse', 'halfnoyield', 'halfgroups', 'halfsource']
 CONTROLS += PAIR_CONTROLS
 # (Those of companions: only when VF_PAIRS!=0 and VF_COMPANIONS=1.)
-COMPANION_CONTROLS = ['compnotsettled', 'compbadlane', 'compdrop', 'compnonwhole']
+COMPANION_CONTROLS = ['compnotsettled', 'compbadlane', 'compdrop', 'compnonwhole', 'halfgroup_unwaited']
 CONTROLS += COMPANION_CONTROLS
 # (Those of borrowed registers: only when VF_BORROW=1.)
 BORROW_CONTROLS = ['alive_pair', 'alive_home', 'no_borrow_wait', 'no_late_borrow', 'late_writer', 'written_pair', 'shared_home', 'overlap_pool', 'short_home', 'pool_in_home_unsaid']

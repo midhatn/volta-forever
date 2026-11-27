@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+### Added
+
+- Opt-in `VF_COMPANIONS=1` (off by default; `0` or unset leaves translated output unchanged, and `VF_PAIRS=0` or `VF_SAFE=1` turns it off) enables companion register hoisting for loop-invariant whole-row matrix load addresses, per-group HMMA accumulator scoreboards (`0..=3`) with `wait_on_groups` synchronization onto later non-half slices (`wait_added` two-cycle wait gap), and `usched=18` with `Ra.reuse`/`Rb.reuse` on `STEP0..2` of paired `HMMA.884` steps in both the Rust and Python translators (`docs/pairs.md`, sections 8 and 12), keeping `LEPC`+`CALL.REL` pairs unsplit, dropping companions at levels 0, 1, and 2 before giving up pairs, and adding `VF_COMPANIONS=1` policy/cache separation plus grouped scoreboard checks (`halfgroup_unwaited`, 141 controls; pair controls also run under `companions` in `tests/sass/controls.sh`) and `k_pairs` V100 speedup measurements of 1.08x to 1.95x with bit-identical outputs (pull request #24, by midhatn).
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed
