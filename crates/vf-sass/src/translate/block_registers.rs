@@ -14,6 +14,27 @@ pub(super) fn budget(registers: u32, info: &[u8]) -> u32 {
     registers_for(threads)
 }
 
+/// Effective resident warps per GV100 subpartition for `registers`, rounding down to whole CTAs
+/// when `info` fixes a CTA size (`EIATTR_REQNTID`).
+pub(super) fn occupancy_warps(registers: u32, info: &[u8]) -> u32 {
+    let regs_per_warp = (32 * registers.max(1)).next_multiple_of(256);
+    let per_sub = (16_384 / regs_per_warp).min(16);
+    if let Some(req) = required_threads(info) {
+        let groups = req.div_ceil(128).max(1);
+        (per_sub / groups) * groups
+    } else {
+        per_sub
+    }
+}
+
+/// Largest register count per thread (`<= 255`) preserving at least `occupancy_warps(registers, info)`
+/// on GV100.
+#[cfg(test)]
+pub(super) fn occupancy_target(registers: u32, info: &[u8]) -> u32 {
+    let w = occupancy_warps(registers, info);
+    16_384u32.checked_div(w).map_or(255, |n| (n / 256 * 8).min(255))
+}
+
 /// The most registers a thread may have for a block of `threads` threads to be launched on a
 /// GV100.
 pub(super) fn registers_for(threads: u32) -> u32 {
@@ -115,6 +136,28 @@ mod tests {
         assert_eq!(budget(64, &[4, 0x10, 12, 0, 1, 0]), 64);
         assert_eq!(budget(64, &shape(0x05, [0, 1, 1])), 64);
         assert_eq!(budget(64, &shape(0x10, [u32::MAX, 4, 4])), 64);
+    }
+
+    #[test]
+    fn occupancy_warps_and_targets_follow_gv100_tiers() {
+        assert_eq!(occupancy_warps(32, &[]), 16);
+        assert_eq!(occupancy_target(32, &[]), 32);
+        assert_eq!(occupancy_warps(40, &[]), 12);
+        assert_eq!(occupancy_target(40, &[]), 40);
+        assert_eq!(occupancy_warps(64, &[]), 8);
+        assert_eq!(occupancy_target(64, &[]), 64);
+        assert_eq!(occupancy_warps(80, &[]), 6);
+        assert_eq!(occupancy_target(80, &[]), 80);
+        assert_eq!(occupancy_warps(82, &[]), 5);
+        assert_eq!(occupancy_warps(96, &[]), 5);
+        assert_eq!(occupancy_warps(128, &[]), 4);
+        assert_eq!(occupancy_warps(255, &[]), 2);
+        // REQNTID=256 (groups=2): 5 warps/subpartition rounds down to 4 warps/subpartition (2 CTAs),
+        // matching 80->82 unchanged CTA occupancy when rounded down, whereas 6->4 drops a CTA!
+        let req256 = shape(0x10, [256, 1, 1]);
+        assert_eq!(occupancy_warps(80, &req256), 6);
+        assert_eq!(occupancy_warps(82, &req256), 4);
+        assert_eq!(occupancy_target(80, &req256), 80);
     }
     #[test]
     fn a_required_block_is_read_from_its_own_attribute_alone() {

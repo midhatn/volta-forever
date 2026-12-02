@@ -65,6 +65,10 @@ struct Item {
     says: bool,
     /// The borrowed registers that the sequence it is part of writes for the translation.
     borrows: Option<Box<RegSet>>,
+    /// Whether this item leads a sequence that must wait on prior scoreboards of `borrows` (`VF_OCCUPANCY=1`).
+    borrow_wait: bool,
+    /// Whether the straight-line late-read pass added a scoreboard wait to this item (`VF_OCCUPANCY=1`).
+    late_wait: bool,
     /// Its result is waited for with that of a later instruction of its sequence: the schedule
     /// treats it like a writer that names a scoreboard.
     covered: bool,
@@ -95,6 +99,8 @@ impl Item {
             also_mask: 0,
             says: false,
             borrows: None,
+            borrow_wait: false,
+            late_wait: false,
             covered: false,
             anew: false,
             more_reads: Vec::new(),
@@ -326,6 +332,9 @@ pub struct Options {
     /// its registers taken at the instruction). 8: level 3 first for every kernel, for tests.
     /// 9: try to preserve the source kernel’s register-limited maximum CTA size on GV100.
     pub borrow: u32,
+    /// Recover GV100 occupancy tiers lost to translation via zero-spill register borrowing
+    /// (`VF_OCCUPANCY=1`, off by default).
+    pub occupancy: bool,
 }
 
 /// The value of `Options::borrow` when nothing says otherwise (`VF_BORROW` unset or empty).
@@ -342,6 +351,7 @@ impl Default for Options {
             pairs: true,
             aligned_rows: true,
             borrow: BORROW_DEFAULT,
+            occupancy: false,
         }
     }
 }
@@ -357,6 +367,9 @@ impl Options {
             opts.aligned_rows = v != "0";
         }
         opts.borrow = borrow_from(std::env::var("VF_BORROW").ok().as_deref());
+        if let Ok(v) = std::env::var("VF_OCCUPANCY") {
+            opts.occupancy = v == "1";
+        }
         opts
     }
 }

@@ -106,7 +106,7 @@ MAP gets one line per instruction of the result (function, new offset, old
 offset, what was done), and `MAP.lives` beside it what `reference/validate.py`
 reads with the map (where the uniform predicates live, what was borrowed where),
 as `reference/translate.py` writes them. REPORT gets one line per function
-(`ok`, or why it was refused). `VF_BORROW`, `VF_PAIRS` and `VF_ALIGNED_ROWS`
+(`ok`, or why it was refused). `VF_BORROW`, `VF_OCCUPANCY`, `VF_PAIRS` and `VF_ALIGNED_ROWS`
 apply as in the layer.
 
 
@@ -451,6 +451,31 @@ A translated function needs registers of its own:
 Where those registers come from is the subject of the borrowing levels. The
 choice is made by `VF_BORROW` (default 7).
 
+
+### Opt-in occupancy recovery (`VF_OCCUPANCY=1`)
+
+Off by default so existing translations at every `VF_BORROW` setting stay byte-identical.
+With `VF_OCCUPANCY=1`, after a standalone kernel (no local frame, no `LDL`/`STL`, no
+relocations, and no jump tables) translates at level 0, the translator compares the actual
+level-0 register count against the source kernel's GV100 register-limited warp tier. When a
+tier is lost, it retries zero-spill borrowing (levels 1 and 2) under an enhanced borrowing
+mode and keeps the result only if it recovers a strictly higher warp tier:
+
+- **Value-flow web homes**: each uniform register's liveness is decomposed into connected
+  value-flow webs (with 64-bit pair webs coupled as aligned units), allowing disjoint webs
+  of the same uniform register to take different borrowed homes. At levels 1 and 2, any
+  homed unit whose uniform registers are already unhomed elsewhere (or leave a zero-touch
+  phantom web unhomed across `CALL.ABS`) is rolled back so no dead register is wasted above
+  `highest`.
+- **Exact-callee caller-live propagation**: for isolated `CALL.REL` routines with clean
+  unconditional `RET.REL` and no `CALL.ABS`/`JCAL` or shared inexact return, caller-live
+  registers are propagated into the callee body without feeding back into callers.
+- **Cost-ranked pool selection and narrowed waits**: `free_at` prefers borrowed pool
+  registers with the fewest scoreboard-bound accesses and unannounced late reads; first
+  writes to borrowed registers wait only on the scoreboards that write or late-read those
+  specific registers; and a straight-line pass inserts a read-barrier wait on any later
+  program instruction that overwrites a borrowed register read late by a translated
+  instruction.
 
 ### Level 0: above the program's
 

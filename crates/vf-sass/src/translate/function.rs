@@ -592,6 +592,137 @@ pub(super) fn translate_function(
         });
     }
 
+    if ctx.borrow.as_ref().is_some_and(|b| b.enhanced) && items.iter().any(|item| item.borrow_wait) {
+        let mut boards_of = [0u8; 256];
+        for item in &items {
+            let wb = ((item.word >> WRITE_BARRIER) & 7) as u32;
+            let rb = ((item.word >> READ_BARRIER) & 7) as u32;
+            let d70 = item.d.as_ref().unwrap();
+            if wb < 7 {
+                let bit = 1u8 << wb;
+                for &(l, r) in &d70.writes {
+                    if l == LETTER_R && r < 255 {
+                        boards_of[r as usize] |= bit;
+                    }
+                }
+                if item.origin < fd.src.len() {
+                    for &(l, r) in &fd.src[item.origin].writes {
+                        if l == LETTER_R && r < 255 {
+                            boards_of[r as usize] |= bit;
+                        }
+                    }
+                }
+            }
+            if !item.late && !matches!(item.what, "on the sum" | "on the uniform part" | "on the product") && rb < 7 {
+                let bit = 1u8 << rb;
+                for &(l, r, _) in &d70.reads {
+                    if l == LETTER_R && r < 255 {
+                        boards_of[r as usize] |= bit;
+                    }
+                }
+            }
+        }
+        for item in &mut items {
+            if item.borrow_wait
+                && let Some(ref borrows) = item.borrows
+            {
+                let mut mask = 0u8;
+                for (wi, &word) in borrows.iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let r = wi * 64 + m.trailing_zeros() as usize;
+                        if r < 255 {
+                            mask |= boards_of[r];
+                        }
+                        m &= m - 1;
+                    }
+                }
+                if mask != 0 {
+                    item.word |= u128::from(mask) << WAIT;
+                    if let Some(d_new) = ctx.dec70.decode_arc(item.word) {
+                        item.d = Some(d_new);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref borrow) = ctx.borrow
+        && borrow.enhanced
+        && !borrow.used.is_empty()
+    {
+        let mut used_below: RegSet = [0; 4];
+        for &r in &borrow.used {
+            if r <= borrow.highest {
+                regset_set(&mut used_below, r);
+            }
+        }
+        if !regset_is_empty(&used_below) {
+            for k in 0..items.len() {
+                if items[k].what == "same" || items[k].late {
+                    continue;
+                }
+                let (is_late, reads_above, mine, wb, rb) = {
+                    let d70 = items[k].d.as_ref().unwrap();
+                    if !d70.kind.is_late() {
+                        continue;
+                    }
+                    let mut reads_above = false;
+                    let mut mine: RegSet = [0; 4];
+                    for &(l, r, _) in &d70.reads {
+                        if l == LETTER_R {
+                            if r > borrow.highest {
+                                reads_above = true;
+                            } else if regset_test(&used_below, r) {
+                                regset_set(&mut mine, r);
+                            }
+                        }
+                    }
+                    let wb = ((items[k].word >> WRITE_BARRIER) & 7) as u32;
+                    let rb = ((items[k].word >> READ_BARRIER) & 7) as u32;
+                    (true, reads_above, mine, wb, rb)
+                };
+                if !is_late || reads_above || regset_is_empty(&mine) {
+                    continue;
+                }
+                let boards_mask: u8 = (if wb < 7 { 1u8 << wb } else { 0 }) | (if rb < 7 { 1u8 << rb } else { 0 });
+                for j in (k + 1)..items.len() {
+                    if (((items[j].word >> WAIT) & 63) as u8 & boards_mask) != 0 {
+                        break;
+                    }
+                    let (is_bru, writes_mine) = {
+                        let dj = items[j].d.as_ref().unwrap();
+                        (
+                            dj.kind == crate::decode::Kind::BRU,
+                            dj.writes.iter().any(|&(l, r)| l == LETTER_R && regset_test(&mine, r)),
+                        )
+                    };
+                    if is_bru {
+                        break;
+                    }
+                    if writes_mine {
+                        let wait_sb = if rb < 7 {
+                            rb
+                        } else if wb < 7 {
+                            wb
+                        } else {
+                            return Err(Refused(format!(
+                                "late read of borrowed register at 0x{:x} has no scoreboard to wait on",
+                                16 * items[k].origin
+                            )));
+                        };
+                        items[j].word |= 1u128 << (WAIT + wait_sb);
+                        items[j].late_wait = true;
+                        if let Some(d_new) = ctx.dec70.decode_arc(items[j].word) {
+                            items[j].d = Some(d_new);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let (relocate, lepc_pairs) = return_addresses(&mut items, &targets, fd)?;
     schedule(&mut items, &targets)?;
     super::return_addr::lepc_pairs_adjacent(&items, &lepc_pairs)?;
@@ -638,7 +769,7 @@ fn apply_borrowed_mines(
     }
     for &(l, u) in &d.writes {
         if l == LETTER_U
-            && let Some(&r) = borrow.homes.get(&u)
+            && let Some(r) = borrow.home_at(i, u)
         {
             regset_set(&mut mine, r);
         }
@@ -648,7 +779,11 @@ fn apply_borrowed_mines(
         regset_set(&mut mine, pool_r + 1);
     }
     if !regset_is_empty(&mine) {
-        group[0].word |= 63u128 << WAIT;
+        if borrow.enhanced {
+            group[0].borrow_wait = true;
+        } else {
+            group[0].word |= 63u128 << WAIT;
+        }
         let shared = Box::new(mine);
         for item in group {
             item.borrows = Some(shared.clone());
@@ -688,11 +823,17 @@ fn lives(
         }
     }
     if let Some(b) = borrow {
-        let mut homes: Vec<(u32, u32)> = b.homes.iter().map(|(&u, &r)| (u, r)).collect();
-        homes.sort_unstable();
-        for (u, r) in homes {
-            let span = b.spans.get(&u).map_or_else(Vec::new, |span| offsets(span));
-            lives.push((i64::from(u), i64::from(r), "home", span));
+        if b.enhanced {
+            for (u, r, span) in &b.web_homes {
+                lives.push((i64::from(*u), i64::from(*r), "home", offsets(span)));
+            }
+        } else {
+            let mut homes: Vec<(u32, u32)> = b.homes.iter().map(|(&u, &r)| (u, r)).collect();
+            homes.sort_unstable();
+            for (u, r) in homes {
+                let span = b.spans.get(&u).map_or_else(Vec::new, |span| offsets(span));
+                lives.push((i64::from(u), i64::from(r), "home", span));
+            }
         }
         let mut given: Vec<_> = given_at.iter().collect();
         given.sort_unstable();

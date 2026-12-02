@@ -68,12 +68,14 @@ python3 -I - "$W/reference" "$out/of-the-program" > "$out/todo" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import controls as c
-passes = [('default', [x for x in c.CONTROLS if x != 'as it is' and x not in c.COMPANION_CONTROLS]),
+passes = [('default', [x for x in c.CONTROLS if x != 'as it is' and x not in c.COMPANION_CONTROLS and x not in c.OCCUPANCY_CONTROLS]),
           ('1', c.BORROW_CONTROLS),
           ('8', c.FRAME_CONTROLS + c.PRODUCT_L3_CONTROLS + ['unguarded', 'lanes', 'lane_unread', 'unwaited', 'unordered', 'soon']),
           ('5', c.ROOM_CONTROLS + c.FRAME_CONTROLS),
           ('3', c.BASE_CONTROLS),
-          ('companions', c.COMPANION_CONTROLS)]
+          ('companions', c.COMPANION_CONTROLS),
+          ('occupancy', c.BORROW_CONTROLS + c.OCCUPANCY_CONTROLS),
+          ('occupancy-1', c.BORROW_CONTROLS + c.OCCUPANCY_CONTROLS)]
 for name, controls in passes:
     print(name, 'as-it-is')
 for name, controls in passes:
@@ -85,9 +87,11 @@ export W out
 one() {
     local pass=$1 name=$2 cubins
     mapfile -t cubins < "$out/cubins"
-    if [ "$pass" = default ]; then unset VF_BORROW VF_COMPANIONS
-    elif [ "$pass" = companions ]; then unset VF_BORROW; export VF_COMPANIONS=1
-    else unset VF_COMPANIONS; export VF_BORROW=$pass; fi
+    if [ "$pass" = default ]; then unset VF_BORROW VF_COMPANIONS VF_OCCUPANCY
+    elif [ "$pass" = companions ]; then unset VF_BORROW VF_OCCUPANCY; export VF_COMPANIONS=1
+    elif [ "$pass" = occupancy ]; then unset VF_BORROW VF_COMPANIONS; export VF_OCCUPANCY=1
+    elif [ "$pass" = occupancy-1 ]; then unset VF_COMPANIONS; export VF_BORROW=1 VF_OCCUPANCY=1
+    else unset VF_COMPANIONS VF_OCCUPANCY; export VF_BORROW=$pass; fi
     if [ "$name" = as-it-is ]; then python3 -I "$W/reference/controls.py" -c 'as it is' "${cubins[@]}"
     else python3 -I "$W/reference/controls.py" -u -c "$name" "${cubins[@]}"; fi > "$out/$pass.$name.txt" 2>&1
 }

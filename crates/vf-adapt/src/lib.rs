@@ -111,6 +111,9 @@ pub struct Policy {
     /// program's own that hold nothing, then with nothing kept in a register at all, kernels with
     /// tensor-core products included.
     pub borrow: u32,
+    /// Opt-in GV100 occupancy-tier recovery via zero-spill register borrowing (`VF_OCCUPANCY=1`,
+    /// off by default). Like `borrow`, this keeps arithmetic bit-identical to the program.
+    pub occupancy: bool,
     /// For an image that the driver loads for every GPU of the process (a library,
     /// `cuLibraryLoadData`): the entries of a fat binary that are rewritten or translated for the
     /// device are kept beside what replaces them, so that a later card in the same machine is
@@ -265,6 +268,7 @@ impl Default for Policy {
             translate: Translate::WithoutPtx,
             pairs: true,
             borrow: vf_sass::translate::BORROW_DEFAULT,
+            occupancy: false,
             keep_sources: false,
             safe: false,
         }
@@ -591,6 +595,9 @@ impl Policy {
         if let Ok(value) = std::env::var("VF_BORROW") {
             self.borrow = vf_sass::translate::borrow_from(Some(&value));
         }
+        if let Ok(value) = std::env::var("VF_OCCUPANCY") {
+            self.occupancy = value == "1";
+        }
         if std::env::var("VF_REPORTED_TRAPS").as_deref() == Ok("0") {
             self.lowering.reported_traps = false;
         }
@@ -716,6 +723,7 @@ impl Policy {
             pairs: self.pairs,
             aligned_rows: self.lowering.aligned_rows,
             borrow: self.borrow,
+            occupancy: self.occupancy,
         };
         let translated = vf_sass::translate::translate_with_options(cubin, false, &opts)?;
         let (mut refused, mut emulated) = (Vec::new(), Vec::new());
@@ -3535,12 +3543,13 @@ mod tests {
         );
         // What gives the default's bits, what refuses instead of computing otherwise, and what the
         // programs are told: left as they are (the pairs of machine code apart).
-        let kept: [Change; 6] = [
+        let kept: [Change; 7] = [
             &|p| p.lowering.bf16_column = Bf16Column::Ordered,
             &|p| p.lowering.bf16_row = Bf16Row::Ordered,
             &|p| p.translate = Translate::Never,
             &|p| p.told_sm = Some(80),
             &|p| p.borrow = 9,
+            &|p| p.occupancy = true,
             &|p| p.lowering.aligned_rows = false,
         ];
         for change in kept {

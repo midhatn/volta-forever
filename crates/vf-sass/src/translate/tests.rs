@@ -723,8 +723,15 @@ fn free_at_skips_given() {
         taken: vec![regset_empty()],
         touch: std::sync::Arc::new(vec![regset_empty()]),
         never: regset_empty(),
+        enhanced: false,
         homes: HashMap::new(),
         spans: HashMap::new(),
+        late_read_counts: [0u32; 256],
+        board_costs: [0u32; 256],
+        home_at_insn: Vec::new(),
+        web_homes: Vec::new(),
+        unhomed_u: HashSet::new(),
+        unhomed_pairs: HashSet::new(),
         used: HashSet::new(),
         everything: false,
         slots: HashMap::new(),
@@ -767,8 +774,15 @@ fn free_at_returns_none_when_full() {
         taken: vec![regset_empty()],
         touch: std::sync::Arc::new(vec![regset_empty()]),
         never: regset_empty(),
+        enhanced: false,
         homes: HashMap::new(),
         spans: HashMap::new(),
+        late_read_counts: [0u32; 256],
+        board_costs: [0u32; 256],
+        home_at_insn: Vec::new(),
+        web_homes: Vec::new(),
+        unhomed_u: HashSet::new(),
+        unhomed_pairs: HashSet::new(),
         used: HashSet::new(),
         everything: false,
         slots: HashMap::new(),
@@ -2673,4 +2687,861 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
             assert_ne!((next >> WAIT) & (1 << ARRIVES), 0, "VF_BORROW={borrow} +{origin:#x}");
         }
     }
+}
+
+/// With `occupancy: true` (`VF_OCCUPANCY=1`), a stackless kernel whose actual level-0 translated
+/// register count crosses a GV100 warp occupancy tier recovers a full warp tier via zero-spill
+/// borrowing without allocating a local frame, while a function with a local stack frame
+/// (`EIATTR_FRAME_SIZE > 0` / `LDL`/`STL`, such as `k_pairs::p_callee`) stays untouched.
+#[test]
+fn occupancy_cliff_recovers_full_warp_tier_without_spills() {
+    let groups = include_bytes!("../../../../tests/kernels/k_groups.135.sm75.cubin");
+    let default_opts = translate_with_options(groups, false, &Options::default()).unwrap();
+    let occ_opts = translate_with_options(
+        groups,
+        true,
+        &Options {
+            occupancy: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let out_def = crate::elf::Elf::parse(&default_opts.bytes).unwrap();
+    let out_occ = crate::elf::Elf::parse(&occ_opts.bytes).unwrap();
+    let map = occ_opts.map.unwrap();
+    for name in ["g_shared", "g_once"] {
+        let report = occ_opts.report.iter().find(|r| r.name == name).unwrap();
+        assert_eq!(report.refused, None);
+        let c_def = out_def.sections[out_def.section(&format!(".text.{name}")).unwrap()].info >> 24;
+        let c_occ = out_occ.sections[out_occ.section(&format!(".text.{name}")).unwrap()].info >> 24;
+        assert_eq!(c_def, 82, "expected {name} at default to take 82 registers");
+        assert!(
+            c_occ <= 80,
+            "expected {name} with VF_OCCUPANCY=1 to recover <= 80 registers (6 warps/subpartition), got {c_occ}"
+        );
+        assert!(
+            !map.iter().any(|(f, _, _, what)| f == name && what.starts_with("mem:")),
+            "occupancy recovery must stay zero-spill without local-memory frame ops"
+        );
+    }
+
+    // A kernel with a local stack frame (`STACK:128`, `LDL`/`STL`) must NOT borrow for occupancy.
+    let pairs = include_bytes!("../../../../tests/kernels/k_pairs.135.sm75.cubin");
+    let pairs_def = translate_with_options(pairs, false, &Options::default()).unwrap();
+    let pairs_occ = translate_with_options(
+        pairs,
+        false,
+        &Options {
+            occupancy: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        pairs_def.bytes, pairs_occ.bytes,
+        "local-frame k_pairs must stay byte-identical even with VF_OCCUPANCY=1"
+    );
+}
+
+/// With `occupancy: false` (default), `Options::default()` matches `borrow: 6` on cliff kernels
+/// like `k_groups` so existing translations stay unchanged unless `VF_OCCUPANCY=1` is opted in.
+#[test]
+fn occupancy_off_matches_default_level_0_on_cliff_kernel() {
+    let groups = include_bytes!("../../../../tests/kernels/k_groups.135.sm75.cubin");
+    let def = translate_with_options(groups, false, &Options::default()).unwrap();
+    let b6 = translate_with_options(
+        groups,
+        false,
+        &Options {
+            borrow: 6,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        def.bytes, b6.bytes,
+        "default occupancy=false must leave k_groups identical to borrow=6"
+    );
+}
+
+/// Disjoint SSA value-flow webs of the same uniform register may occupy different ordinary
+/// registers when no single register is free across both webs.
+#[test]
+fn borrowed_splits_disjoint_uniform_webs_to_break_cliff() {
+    let fd = make_borrow_func(
+        &[
+            (&[(LETTER_R, 3, 0), (LETTER_R, 4, 0)], &[(LETTER_U, 4)]),
+            (&[(LETTER_U, 4, 0), (LETTER_R, 3, 0), (LETTER_R, 4, 0)], &[]),
+            (&[(LETTER_R, 4, 0)], &[(LETTER_R, 2)]),
+            (&[(LETTER_R, 2, 0), (LETTER_R, 4, 0)], &[(LETTER_U, 4)]),
+            (&[(LETTER_U, 4, 0), (LETTER_R, 2, 0), (LETTER_R, 4, 0)], &[]),
+            (&[(LETTER_R, 4, 0)], &[]),
+        ],
+        4,
+        &[4],
+        &[],
+        false,
+    );
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(b.unhomed_u.is_empty(), "split webs should all find homes");
+    assert_eq!(b.web_homes.len(), 2);
+    assert_eq!(b.home_at(0, 4), Some(2));
+    assert_eq!(b.home_at(1, 4), Some(2));
+    assert_eq!(b.home_at(2, 4), None);
+    assert_eq!(b.home_at(3, 4), Some(3));
+    assert_eq!(b.home_at(4, 4), Some(3));
+}
+
+/// Exact internal CALL.REL/RET.REL subroutines follow caller liveness instead of treating every
+/// register of the function as live at the return.
+#[test]
+fn borrowed_exact_call_rel_liveness_avoids_spurious_busy() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    let call_rel_word: u128 = 0x000fea0003c00000_0000002000007944;
+    let exit_word: u128 = 0x000fea0003800000_000000000000794d;
+    let ret_rel_word: u128 = 0x000fee0003c3ffff_ffffe6a004007950;
+    let mut src = Vec::new();
+    // 0: call_rel -> insn 3
+    let mut d0 = dec75.decode(call_rel_word).unwrap();
+    d0.reads = vec![];
+    d0.writes = vec![];
+    src.push(d0);
+    // 1: R10 written and immediately dead after call
+    let mut d1 = dec75.decode(nop_word).unwrap();
+    d1.reads = vec![];
+    d1.writes = vec![(LETTER_R, 10)];
+    src.push(d1);
+    // 2: EXIT
+    let mut d2 = dec75.decode(exit_word).unwrap();
+    d2.reads = vec![];
+    d2.writes = vec![];
+    src.push(d2);
+    // 3: callee writes UR4, reads R2
+    let mut d3 = dec75.decode(nop_word).unwrap();
+    d3.reads = vec![(LETTER_R, 2, 0)];
+    d3.writes = vec![(LETTER_U, 4)];
+    src.push(d3);
+    // 4: callee reads UR4, R2..R9 busy
+    let mut d4 = dec75.decode(nop_word).unwrap();
+    d4.reads = vec![
+        (LETTER_U, 4, 0),
+        (LETTER_R, 2, 0),
+        (LETTER_R, 3, 0),
+        (LETTER_R, 4, 0),
+        (LETTER_R, 5, 0),
+        (LETTER_R, 6, 0),
+        (LETTER_R, 7, 0),
+        (LETTER_R, 8, 0),
+        (LETTER_R, 9, 0),
+    ];
+    d4.writes = vec![];
+    src.push(d4);
+    // 5: ret__REL
+    let mut d5 = dec75.decode(ret_rel_word).unwrap();
+    d5.reads = vec![];
+    d5.writes = vec![];
+    src.push(d5);
+
+    let fd = FuncData {
+        name: "call_rel_liveness_test".into(),
+        registers: 11,
+        tables: vec![],
+        src,
+        uniform: vec![4],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 10,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(
+        !regset_test(&b.busy[3], 10) && !regset_test(&b.busy[4], 10) && !regset_test(&b.busy[5], 10),
+        "R10 is dead across the exact CALL.REL and must not be marked busy inside the callee"
+    );
+    assert_eq!(b.home_at(3, 4), Some(10));
+    assert_eq!(b.home_at(4, 4), Some(10));
+}
+
+/// Exact CALL.REL liveness is disabled whenever any CALL.ABS (or JCAL/unresolved call) exists in
+/// the function, because an indirect/absolute call may enter any offset in the section.
+#[test]
+fn borrowed_exact_call_disabled_when_call_abs_or_jcal_present() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    // CALL.REL target = 16*0 + 16 + 0x30 = 0x40 (insn 4).
+    let call_rel_to4: u128 = 0x000fea0003c00000_0000003000007944;
+    let call_abs_word: u128 = 0x000fc20003800000_0000000000007943;
+    let exit_word: u128 = 0x000fea0003800000_000000000000794d;
+    let ret_rel_word: u128 = 0x000fee0003c3ffff_ffffe6a004007950;
+    let mut src = Vec::new();
+    let mut d0 = dec75.decode(call_rel_to4).unwrap();
+    d0.reads = vec![];
+    d0.writes = vec![];
+    src.push(d0);
+    let mut d1 = dec75.decode(nop_word).unwrap();
+    d1.reads = vec![];
+    d1.writes = vec![(LETTER_R, 10)];
+    src.push(d1);
+    let mut d2 = dec75.decode(call_abs_word).unwrap();
+    d2.reads = vec![];
+    d2.writes = vec![];
+    src.push(d2);
+    let mut d3 = dec75.decode(exit_word).unwrap();
+    d3.reads = vec![];
+    d3.writes = vec![];
+    src.push(d3);
+    let mut d4 = dec75.decode(nop_word).unwrap();
+    d4.reads = vec![(LETTER_R, 2, 0)];
+    d4.writes = vec![];
+    src.push(d4);
+    let mut d5 = dec75.decode(ret_rel_word).unwrap();
+    d5.reads = vec![];
+    d5.writes = vec![];
+    src.push(d5);
+
+    let fd = FuncData {
+        name: "call_abs_disables_exact_test".into(),
+        registers: 11,
+        tables: vec![],
+        src,
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 10,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(
+        regset_test(&b.busy[4], 10) && regset_test(&b.busy[5], 10),
+        "CALL.ABS present: R10 must conservatively stay busy inside callee"
+    );
+}
+
+/// Exact CALL.REL liveness rejects callees whose `RET.REL` carries a second predicate (`Pp`),
+/// because lanes where `Pp` is false fall through past the return.
+#[test]
+fn borrowed_exact_call_disabled_for_second_predicate_ret() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    // CALL.REL target = 16*0 + 16 + 0x20 = 0x30 (insn 3).
+    let call_rel_to3: u128 = 0x000fea0003c00000_0000002000007944;
+    let exit_word: u128 = 0x000fea0003800000_000000000000794d;
+    // ret__REL P0, R4
+    let ret_rel_p0_word: u128 = 0x000fc20000000000_0000000004007950;
+    let mut src = Vec::new();
+    let mut d0 = dec75.decode(call_rel_to3).unwrap();
+    d0.reads = vec![];
+    d0.writes = vec![];
+    src.push(d0);
+    let mut d1 = dec75.decode(nop_word).unwrap();
+    d1.reads = vec![];
+    d1.writes = vec![(LETTER_R, 10)];
+    src.push(d1);
+    let mut d2 = dec75.decode(exit_word).unwrap();
+    d2.reads = vec![];
+    d2.writes = vec![];
+    src.push(d2);
+    // 3: callee falls through conditional RET.REL P0 into insn 4 reading R10
+    let mut d3 = dec75.decode(ret_rel_p0_word).unwrap();
+    d3.reads = vec![];
+    d3.writes = vec![];
+    src.push(d3);
+    let mut d4 = dec75.decode(nop_word).unwrap();
+    d4.reads = vec![(LETTER_R, 10, 0)];
+    d4.writes = vec![];
+    src.push(d4);
+    let mut d5 = dec75.decode(exit_word).unwrap();
+    d5.reads = vec![];
+    d5.writes = vec![];
+    src.push(d5);
+
+    let fd = FuncData {
+        name: "ret_rel_pp_inexact_test".into(),
+        registers: 11,
+        tables: vec![],
+        src,
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 10,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(
+        regset_test(&b.busy[3], 10) && regset_test(&b.busy[4], 10),
+        "conditional RET.REL Pp must mark callee inexact and keep R10 busy"
+    );
+}
+
+/// An exact callee whose body shares a `RET.REL` tail with an inexact subroutine must also be
+/// treated as inexact so exact return disconnection never hides an inexact return path.
+#[test]
+fn borrowed_exact_call_shared_tail_with_inexact_callee_is_disabled() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    // 0: CALL.REL -> 4 (target = 16*0 + 16 + 0x30 = 0x40)
+    let call_rel_to4: u128 = 0x000fea0003c00000_0000003000007944;
+    // 1: CALL.REL -> 3 (target = 16*1 + 16 + 0x10 = 0x30)
+    let call_rel_to3: u128 = 0x000fea0003c00000_0000001000007944;
+    let exit_word: u128 = 0x000fea0003800000_000000000000794d;
+    // 3: conditional/guarded return or self-fallthrough making target 3 inexact, sharing 4->5 ret__REL!
+    let ret_rel_p0_word: u128 = 0x000fc20000000000_0000000004007950;
+    let ret_rel_word: u128 = 0x000fee0003c3ffff_ffffe6a004007950;
+    let mut src = Vec::new();
+    let mut d0 = dec75.decode(call_rel_to4).unwrap();
+    d0.reads = vec![];
+    d0.writes = vec![];
+    src.push(d0);
+    let mut d1 = dec75.decode(call_rel_to3).unwrap();
+    d1.reads = vec![];
+    d1.writes = vec![];
+    src.push(d1);
+    let mut d2 = dec75.decode(nop_word).unwrap();
+    d2.reads = vec![];
+    d2.writes = vec![(LETTER_R, 10)];
+    src.push(d2);
+    // 2->3? Stop at exit at 2 so main_reachable stops at 2! Actually put EXIT at insn 2:
+    // Let's re-index: insn 0 -> call 5, insn 1 -> R10 written + dead, insn 2 -> CALL 4, insn 3 -> EXIT.
+    src.clear();
+    let call0_to5: u128 = 0x000fea0003c00000_0000004000007944;
+    let call2_to4: u128 = 0x000fea0003c00000_0000001000007944;
+    let mut c0 = dec75.decode(call0_to5).unwrap();
+    c0.reads = vec![];
+    c0.writes = vec![];
+    src.push(c0); // 0 -> target 5
+    let mut w10 = dec75.decode(nop_word).unwrap();
+    w10.reads = vec![];
+    w10.writes = vec![(LETTER_R, 10)];
+    src.push(w10); // 1: R10 defined here (dead across call0_to5)
+    let mut c2 = dec75.decode(call2_to4).unwrap();
+    c2.reads = vec![];
+    c2.writes = vec![];
+    src.push(c2); // 2 -> target 4 (writes R10? No, R10 is read/live after 0 or wait: R10 dead after 2, written at 1!)
+    // Wait: if R10 is written at 1 (unguarded) and never read, R10 is in every_r!
+    let mut ex3 = dec75.decode(exit_word).unwrap();
+    ex3.reads = vec![];
+    ex3.writes = vec![];
+    src.push(ex3); // 3: EXIT
+    let mut s4 = dec75.decode(ret_rel_p0_word).unwrap();
+    s4.reads = vec![];
+    s4.writes = vec![];
+    src.push(s4); // 4: conditional RET.REL P0 (inexact) falling through to 5!
+    let mut s5 = dec75.decode(nop_word).unwrap();
+    s5.reads = vec![(LETTER_R, 2, 0)];
+    s5.writes = vec![];
+    src.push(s5); // 5: target of call 0 (clean entry), falling into shared RET.REL at 6
+    let mut s6 = dec75.decode(ret_rel_word).unwrap();
+    s6.reads = vec![];
+    s6.writes = vec![];
+    src.push(s6); // 6: shared RET.REL
+
+    let fd = FuncData {
+        name: "shared_tail_inexact_test".into(),
+        registers: 11,
+        tables: vec![],
+        src,
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 10,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(
+        regset_test(&b.busy[5], 10) && regset_test(&b.busy[6], 10),
+        "target 5 shares RET.REL 6 with inexact target 4 and must treat R10 as conservatively busy"
+    );
+}
+
+/// An inexact `RET.REL` flows back to every `CALL.REL` continuation in the function; any uniform
+/// register live across that continuation must keep the same home at the return and continuation.
+#[test]
+fn borrowed_inexact_ret_rel_unions_with_call_rel_continuation() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    let call_rel_to3: u128 = 0x000fea0003c00000_0000002000007944;
+    let call_rel_to4: u128 = 0x000fea0003c00000_fffffff000007944;
+    let exit_word: u128 = 0x000fea0003800000_000000000000794d;
+    let ret_rel_word: u128 = 0x000fee0003c3ffff_ffffe6a004007950;
+    let mut src = Vec::new();
+    let mut d0 = dec75.decode(call_rel_to3).unwrap();
+    d0.reads = vec![];
+    d0.writes = vec![];
+    src.push(d0);
+    let mut d1 = dec75.decode(nop_word).unwrap();
+    d1.reads = vec![(LETTER_U, 4, 0), (LETTER_R, 3, 0)];
+    d1.writes = vec![];
+    src.push(d1);
+    let mut d2 = dec75.decode(exit_word).unwrap();
+    d2.reads = vec![];
+    d2.writes = vec![];
+    src.push(d2);
+    let mut d3 = dec75.decode(ret_rel_word).unwrap();
+    d3.reads = vec![(LETTER_R, 3, 0)];
+    d3.writes = vec![];
+    src.push(d3);
+    let mut d4 = dec75.decode(call_rel_to4).unwrap();
+    d4.reads = vec![];
+    d4.writes = vec![];
+    src.push(d4);
+    let mut d5 = dec75.decode(ret_rel_word).unwrap();
+    d5.reads = vec![(LETTER_R, 2, 0)];
+    d5.writes = vec![];
+    src.push(d5);
+
+    let fd = FuncData {
+        name: "inexact_ret_rel_hc_test".into(),
+        registers: 4,
+        tables: vec![],
+        src,
+        uniform: vec![4],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert_eq!(
+        b.home_at(5, 4),
+        b.home_at(1, 4),
+        "UR4 home must remain identical across inexact ret__REL -> call_rel+1 edge"
+    );
+    assert!(b.unhomed_u.contains(&4));
+}
+
+/// Registers kept live in the caller across an exact `CALL.REL`/`RET.REL` remain busy inside the
+/// subroutine so borrowed pools or homes inside the callee cannot overwrite caller-live values.
+#[test]
+fn borrowed_exact_call_rel_preserves_caller_live_out_registers() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    let call_rel_to4: u128 = 0x000fea0003c00000_0000002000007944;
+    let exit_word: u128 = 0x000fea0003800000_000000000000794d;
+    let ret_rel_word: u128 = 0x000fee0003c3ffff_ffffe6a004007950;
+    let mut src = Vec::new();
+    let mut d0 = dec75.decode(nop_word).unwrap();
+    d0.reads = vec![];
+    d0.writes = vec![(LETTER_R, 2)];
+    src.push(d0);
+    let mut d1 = dec75.decode(call_rel_to4).unwrap();
+    d1.reads = vec![];
+    d1.writes = vec![];
+    src.push(d1);
+    let mut d2 = dec75.decode(nop_word).unwrap();
+    d2.reads = vec![(LETTER_R, 2, 0)];
+    d2.writes = vec![];
+    src.push(d2);
+    let mut d3 = dec75.decode(exit_word).unwrap();
+    d3.reads = vec![];
+    d3.writes = vec![];
+    src.push(d3);
+    let mut d4 = dec75.decode(nop_word).unwrap();
+    d4.reads = vec![
+        (LETTER_R, 3, 0),
+        (LETTER_R, 4, 0),
+        (LETTER_R, 5, 0),
+        (LETTER_R, 6, 0),
+        (LETTER_R, 7, 0),
+        (LETTER_R, 8, 0),
+        (LETTER_R, 9, 0),
+    ];
+    d4.writes = vec![(LETTER_U, 4)];
+    src.push(d4);
+    let mut d5 = dec75.decode(nop_word).unwrap();
+    d5.reads = vec![
+        (LETTER_U, 4, 0),
+        (LETTER_R, 3, 0),
+        (LETTER_R, 4, 0),
+        (LETTER_R, 5, 0),
+        (LETTER_R, 6, 0),
+        (LETTER_R, 7, 0),
+        (LETTER_R, 8, 0),
+        (LETTER_R, 9, 0),
+    ];
+    d5.writes = vec![];
+    src.push(d5);
+    let mut d6 = dec75.decode(ret_rel_word).unwrap();
+    d6.reads = vec![];
+    d6.writes = vec![];
+    src.push(d6);
+
+    let fd = FuncData {
+        name: "call_rel_caller_live_out_test".into(),
+        registers: 11,
+        tables: vec![],
+        src,
+        uniform: vec![4],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 10,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(
+        regset_test(&b.busy[4], 2) && regset_test(&b.busy[5], 2) && regset_test(&b.busy[6], 2),
+        "R2 live across CALL.REL must remain busy inside exact callee"
+    );
+    assert!(
+        !regset_test(&b.busy[4], 10),
+        "dead R10 should stay free inside exact callee"
+    );
+    assert_eq!(b.home_at(4, 4), Some(10));
+    assert_eq!(b.home_at(5, 4), Some(10));
+}
+
+/// In enhanced mode, `free_at` skips registers heavily read late (`MioFast`/`MioSlow`/`FMALITE`/
+/// `HMMA` with `rb == 7`), and stays within `highest.min(top)` below level 3 instead of escaping
+/// above `highest`.
+#[test]
+fn free_at_avoids_late_read_and_exceeding_highest() {
+    let mut b = Borrowed {
+        top: 61,
+        highest: 5,
+        enhanced: true,
+        busy: std::sync::Arc::new(vec![regset_empty()]),
+        taken: vec![regset_empty()],
+        touch: std::sync::Arc::new(vec![regset_empty()]),
+        never: regset_empty(),
+        homes: HashMap::new(),
+        spans: HashMap::new(),
+        late_read_counts: [0u32; 256],
+        board_costs: [0u32; 256],
+        home_at_insn: vec![Vec::new()],
+        web_homes: Vec::new(),
+        unhomed_u: HashSet::new(),
+        unhomed_pairs: HashSet::new(),
+        used: HashSet::new(),
+        everything: false,
+        slots: HashMap::new(),
+        predicate_slots: HashMap::new(),
+        frame_bytes: 0,
+        depth: std::sync::Arc::new(vec![None]),
+        r1_fixed: true,
+        room: false,
+        from_r1: false,
+        spill: 0,
+    };
+    b.late_read_counts[2] = 10;
+    b.late_read_counts[3] = 10;
+    assert_eq!(b.free_at(0, 2, &regset_empty()), Some(4));
+    let mut next_busy = vec![b.busy[0]];
+    regset_set(&mut next_busy[0], 4);
+    b.busy = std::sync::Arc::new(next_busy);
+    assert_eq!(b.free_at(0, 2, &regset_empty()), Some(2));
+
+    let original = include_bytes!("../../../../tests/kernels/k_pairs.135.sm75.cubin");
+    let opts = Options {
+        borrow: 1,
+        occupancy: true,
+        ..Options::default()
+    };
+    let result = translate_with_options(original, false, &opts).unwrap();
+    let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let text = &out.sections[out.section(".text.p_callee").unwrap()];
+    let mut dec70 = Decoder::new(70);
+    let mut r2_late_readers = 0usize;
+    let mut r2_rb_injected = 0usize;
+    for chunk in text.data.as_chunks::<16>().0 {
+        let word = u128::from_le_bytes(*chunk);
+        if let Some(d) = dec70.decode(word)
+            && d.kind.is_late()
+            && d.reads.iter().any(|&(l, r, _)| l == LETTER_R && r == 2)
+        {
+            r2_late_readers += 1;
+            let rb = ((word >> crate::generated::special::READ_BARRIER) & 7) as u32;
+            if rb != 7 {
+                r2_rb_injected += 1;
+            }
+        }
+    }
+    assert!(r2_late_readers >= 30, "expected >= 30 late readers of R2 in p_callee");
+    assert!(
+        r2_rb_injected <= 1,
+        "p_callee should avoid R2:R3 for pool borrowing (had {r2_rb_injected} R2 readers with rb != 7)"
+    );
+}
+
+/// `Borrowed::free_at` in enhanced mode skips scoreboard-bound registers (`MioSlow` weighted) when
+/// a zero-wait register pair is available, even when `late_read_counts` is zero for both.
+#[test]
+fn free_at_avoids_scoreboard_bound_registers() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    let mut ldg = dec75.decode(nop_word).unwrap();
+    ldg.kind = Kind::MioSlow;
+    ldg.word = (nop_word & !(7u128 << crate::generated::special::WRITE_BARRIER))
+        | (5u128 << crate::generated::special::WRITE_BARRIER);
+    ldg.writes = vec![(LETTER_R, 2)];
+
+    let mut plain = dec75.decode(nop_word).unwrap();
+    plain.writes = vec![(LETTER_R, 5)];
+
+    let mut read_r5 = dec75.decode(nop_word).unwrap();
+    read_r5.reads = vec![(LETTER_R, 5, 0)];
+
+    let nop = dec75.decode(nop_word).unwrap();
+    let fd = FuncData {
+        name: "test_board_costs".into(),
+        registers: 10,
+        tables: vec![],
+        src: vec![ldg, nop, plain, read_r5],
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: true,
+        uniform_predicates: vec![],
+        highest: 5,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert_eq!(
+        b.free_at(1, 2, &regset_empty()),
+        Some(4),
+        "free_at should pick zero-wait R4:R5 over MioSlow-written R2:R3"
+    );
+}
+
+/// In enhanced mode, first writes to borrowed pool registers wait only on scoreboards that write or
+/// late-read those specific registers (excluding unrelated scoreboards and immediate `rb`
+/// announcements on the translated instruction itself such as `on the product`).
+#[test]
+fn borrowed_pool_wait_excludes_unrelated_scoreboards() {
+    let original = include_bytes!("../../../../tests/kernels/k_pairs.135.sm75.cubin");
+    let opts = Options {
+        borrow: 1,
+        occupancy: true,
+        ..Options::default()
+    };
+    let result = translate_with_options(original, false, &opts).unwrap();
+    let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let text = &out.sections[out.section(".text.p_callee").unwrap()];
+    let mut dec70 = Decoder::new(70);
+    let words: Vec<u128> = text
+        .data
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|c| u128::from_le_bytes(*c))
+        .collect();
+    let idx = 0x01d0 / 16;
+    let d = dec70.decode(words[idx]).unwrap();
+    assert_eq!(d.mnemonic, "SHF");
+    let wait_mask = ((words[idx] >> crate::generated::special::WAIT) & 63) as u32;
+    assert_ne!(wait_mask, 63, "borrow wait must not serialize on all 6 scoreboards");
+    assert!(
+        d.writes.iter().any(|&(l, r)| l == LETTER_R && r == 25),
+        "expected p_callee+0x01d0 SHF to write borrowed R25, got {:?}",
+        d.writes
+    );
+    assert_eq!(
+        wait_mask, 0b111000,
+        "p_callee+0x01d0 wait mask must cover only R25's scoreboards (excluding SB0..SB2)"
+    );
+}
+
+/// In enhanced mode (levels 1–2), a uniform register that has an unhomed web (e.g. a phantom
+/// zero-touch web spanning a `CALL.ABS`) already gets a dedicated register above `highest`; its
+/// remaining webs must be unhomed too so no unused dedicated register or `HL` gap is produced.
+#[test]
+fn enhanced_unhomes_phantom_and_redundant_partial_webs() {
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    let voteu_ur4: u128 = 0x000fe200038e0100_0000000000047886;
+    let popc_r2_ur4: u128 = 0x000ea20008000000_0000000400027d09;
+
+    // Instruction 0: CALL.ABS (marks every R and every UR live -> creates phantom 0-touch web for UR4).
+    let mut call_abs = dec75.decode(nop_word).unwrap();
+    call_abs.name = "call_abs__RRR";
+    call_abs.mnemonic = "CALL";
+    call_abs.kind = Kind::BRU;
+
+    let def_ur4 = dec75.decode(voteu_ur4).unwrap();
+    let use_ur4 = dec75.decode(popc_r2_ur4).unwrap();
+    // Touch R3..R6 after the UR4 web so every_r covers R2..R6 (making CALL.ABS unhomeable)
+    // while R3..R6 remain dead and free across the post-CALL.ABS UR4 web.
+    let mut touch_rest = dec75.decode(nop_word).unwrap();
+    touch_rest.writes = vec![(LETTER_R, 3), (LETTER_R, 4), (LETTER_R, 5), (LETTER_R, 6)];
+
+    let fd = FuncData {
+        name: "test_phantom_partial_web".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![call_abs, def_ur4, use_ur4, touch_rest],
+        uniform: vec![4],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 6,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let b = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert!(b.unhomed_u.contains(&4), "UR4 must be unhomed across CALL.ABS");
+    assert!(
+        b.web_homes.is_empty(),
+        "post-CALL.ABS web of UR4 must be rolled back instead of partially homed: {:?}",
+        b.web_homes
+    );
+    assert_eq!(b.home_at(1, 4), None);
+    assert_eq!(b.home_at(2, 4), None);
+}
+
+/// In enhanced mode, when a translated late instruction (`POPC R2, UR4` -> `POPC R2, R3`) reads a
+/// borrowed home and a subsequent unchanged program instruction (`POPC R3, R6`) writes that same
+/// register before waiting on the read barrier, the straight-line pass inserts the wait on the
+/// writer and `schedule` maintains at least 2 cycles after scoreboard naming.
+#[test]
+fn enhanced_waits_before_program_write_after_late_borrowed_read() {
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    let voteu_ur4: u128 = 0x000fe200038e0100_0000000000047886;
+    let popc_r2_ur4: u128 = 0x000ea20008000000_0000000400027d09;
+    let popc_r7_r6: u128 = 0x000e280000000000_0000000600077309;
+
+    // Make R2..R6 busy across the UR4 web so UR4 gets homed in R7 (the exact register overwritten by popc_r7_r6).
+    let mut hold_r2_r6 = dec75.decode(nop_word).unwrap();
+    hold_r2_r6.writes = vec![
+        (LETTER_R, 2),
+        (LETTER_R, 3),
+        (LETTER_R, 4),
+        (LETTER_R, 5),
+        (LETTER_R, 6),
+    ];
+    let mut use_r2_r6 = dec75.decode(nop_word).unwrap();
+    use_r2_r6.reads = vec![
+        (LETTER_R, 2, 0),
+        (LETTER_R, 3, 0),
+        (LETTER_R, 4, 0),
+        (LETTER_R, 5, 0),
+        (LETTER_R, 6, 0),
+    ];
+
+    let fd = FuncData {
+        name: "test_late_borrowed_read_wait".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            hold_r2_r6,
+            dec75.decode(voteu_ur4).unwrap(),
+            dec75.decode(popc_r2_ur4).unwrap(),
+            dec75.decode(popc_r7_r6).unwrap(),
+            use_r2_r6,
+        ],
+        uniform: vec![4],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 7,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let mut borrow = Borrowed::new_enhanced(&fd, false, None).unwrap();
+    assert_eq!(borrow.home_at(2, 4), Some(7), "expected UR4 to be web-homed in R7");
+    let preds = super::context::stand_ins(&fd).unwrap();
+    let res = super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &preds,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        8,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        true,
+        false,
+        &HashMap::new(),
+        Some(&mut borrow),
+    )
+    .unwrap();
+    let words: Vec<u128> = res
+        .code
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|c| u128::from_le_bytes(*c))
+        .collect();
+    // Locate translated POPC R2, R7 and following program POPC R7, R6.
+    let popc_read_idx = words
+        .iter()
+        .position(|&w| {
+            dec70.decode(w).is_some_and(|d| {
+                d.mnemonic == "POPC"
+                    && d.writes == vec![(LETTER_R, 2)]
+                    && d.reads.iter().any(|&(l, r, _)| l == LETTER_R && r == 7)
+            })
+        })
+        .expect("translated POPC R2, R7");
+    let popc_write_idx = words[popc_read_idx + 1..]
+        .iter()
+        .position(|&w| {
+            dec70
+                .decode(w)
+                .is_some_and(|d| d.mnemonic == "POPC" && d.writes == vec![(LETTER_R, 7)])
+        })
+        .map(|off| popc_read_idx + 1 + off)
+        .expect("program POPC R7, R6");
+    let rb = ((words[popc_read_idx] >> crate::generated::special::READ_BARRIER) & 7) as u32;
+    assert!(rb < 7, "POPC R2, R7 must announce a read barrier, got rb={rb}");
+    let wait_mask = ((words[popc_write_idx] >> crate::generated::special::WAIT) & 63) as u32;
+    assert_ne!(
+        wait_mask & (1 << rb),
+        0,
+        "program POPC R7, R6 must wait on read barrier SB{rb} of POPC R2, R7 (wait=0x{wait_mask:02x})"
+    );
 }

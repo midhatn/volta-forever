@@ -105,6 +105,26 @@ pub(super) fn translate_with_threads(
             }
         }
     }
+    let mut framed_slots: FastSet<usize> = FastSet::default();
+    if let Some(ii) = e.section(".nv.info") {
+        let d = &e.sections[ii].data;
+        let mut pos = 0;
+        while pos + 4 <= d.len() {
+            let fmt = d[pos];
+            let attr = d[pos + 1];
+            let val = u16::from_le_bytes(d[pos + 2..pos + 4].try_into().unwrap()) as usize;
+            if fmt == 4 && matches!(attr, 0x11 | 0x12) && val >= 8 && pos + 4 + val <= d.len() {
+                let symbol = u32::from_le_bytes(d[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                let size = u32::from_le_bytes(d[pos + 8..pos + 12].try_into().unwrap());
+                if size > 0
+                    && let Some(&slot) = by_symbol.get(&symbol)
+                {
+                    framed_slots.insert(slot);
+                }
+            }
+            pos += if fmt == 4 { 4 + val } else { 4 };
+        }
+    }
 
     // Union-find over `0..n_texts` for call groups.
     let mut group_parent: Vec<usize> = (0..n_texts).collect();
@@ -411,7 +431,7 @@ pub(super) fn translate_with_threads(
                 let borrowed_prep_cell: std::cell::OnceCell<Result<BorrowedPrepared, Refused>> =
                     std::cell::OnceCell::new();
                 let get_borrowed_prep = || -> Result<&BorrowedPrepared, Refused> {
-                    match borrowed_prep_cell.get_or_init(|| BorrowedPrepared::new(fs[0], flow_of(0))) {
+                    match borrowed_prep_cell.get_or_init(|| BorrowedPrepared::new(fs[0], flow_of(0), opts.occupancy)) {
                         Ok(p) => Ok(p),
                         Err(e) => Err(Refused(e.0.clone())),
                     }
@@ -523,7 +543,12 @@ pub(super) fn translate_with_threads(
                         )?;
                         let slot = gslots[0];
                         let si = indices[0];
-                        let place_map: HashMap<u32, u32> = b.homes.clone();
+                        let place_map: HashMap<u32, u32> = if b.enhanced { HashMap::new() } else { b.homes.clone() };
+                        let l3_count_next = if b.enhanced {
+                            placed.7.max(b.used.iter().copied().max().map_or(0, |m| m + 1))
+                        } else {
+                            placed.7
+                        };
                         match translate_function(
                             dec70,
                             fs[0],
@@ -535,7 +560,7 @@ pub(super) fn translate_with_threads(
                             None,
                             None,
                             None,
-                            placed.7,
+                            l3_count_next,
                             None,
                             HashMap::new(),
                             HashMap::new(),
@@ -547,6 +572,7 @@ pub(super) fn translate_with_threads(
                             Ok(tr) => {
                                 if say_borrows {
                                     let b = borrowed.as_ref().unwrap();
+                                    let n_homes = if b.enhanced { b.web_homes.len() } else { b.homes.len() };
                                     let gu = if gave_up.is_empty() {
                                         "-".to_string()
                                     } else {
@@ -558,7 +584,7 @@ pub(super) fn translate_with_threads(
                                         f.registers,
                                         tr.count,
                                         f.uniform.len(),
-                                        b.homes.len(),
+                                        n_homes,
                                         b.slots.len(),
                                         b.frame_bytes,
                                         predicates[0].save_slots,
@@ -574,22 +600,35 @@ pub(super) fn translate_with_threads(
                         }
                     }
 
-                    let homes: HashMap<u32, u32> = borrowed.as_ref().map_or_else(HashMap::new, |b| b.homes.clone());
-                    let homed_set: HashSet<u32> = homes.keys().copied().collect();
-                    let uniform_for_placement: Vec<u32> = {
-                        let mut all: Vec<u32> = fs.iter().flat_map(|f| f.uniform.iter().copied()).collect();
-                        all.sort_unstable();
-                        all.dedup();
-                        all.into_iter().filter(|u| !homed_set.contains(u)).collect()
-                    };
-                    let pairs_for_placement: Vec<u32> = {
-                        let mut all: Vec<u32> = fs.iter().flat_map(|f| f.pairs.iter().copied()).collect();
-                        all.sort_unstable();
-                        all.dedup();
-                        all.into_iter().filter(|u| !homed_set.contains(u)).collect()
+                    let enhanced = borrowed.as_ref().is_some_and(|b| b.enhanced);
+                    let (base, uniform_for_placement, pairs_for_placement, homes) = if enhanced {
+                        let b = borrowed.as_ref().unwrap();
+                        let max_borrowed = b.used.iter().copied().max().unwrap_or(0);
+                        let base = fs.iter().map(|f| f.highest).max().unwrap().max(max_borrowed) + 1;
+                        let mut all_u: Vec<u32> = fs.iter().flat_map(|f| f.uniform.iter().copied()).collect();
+                        all_u.sort_unstable();
+                        all_u.dedup();
+                        let u_pl: Vec<u32> = all_u.into_iter().filter(|u| b.unhomed_u.contains(u)).collect();
+                        let mut all_p: Vec<u32> = fs.iter().flat_map(|f| f.pairs.iter().copied()).collect();
+                        all_p.sort_unstable();
+                        all_p.dedup();
+                        let p_pl: Vec<u32> = all_p.into_iter().filter(|u| b.unhomed_pairs.contains(u)).collect();
+                        (base, u_pl, p_pl, HashMap::new())
+                    } else {
+                        let homes: HashMap<u32, u32> = borrowed.as_ref().map_or_else(HashMap::new, |b| b.homes.clone());
+                        let homed_set: HashSet<u32> = homes.keys().copied().collect();
+                        let mut all_u: Vec<u32> = fs.iter().flat_map(|f| f.uniform.iter().copied()).collect();
+                        all_u.sort_unstable();
+                        all_u.dedup();
+                        let u_pl: Vec<u32> = all_u.into_iter().filter(|u| !homed_set.contains(u)).collect();
+                        let mut all_p: Vec<u32> = fs.iter().flat_map(|f| f.pairs.iter().copied()).collect();
+                        all_p.sort_unstable();
+                        all_p.dedup();
+                        let p_pl: Vec<u32> = all_p.into_iter().filter(|u| !homed_set.contains(u)).collect();
+                        (fs.iter().map(|f| f.highest).max().unwrap() + 1, u_pl, p_pl, homes)
                     };
                     let placed = placement(
-                        fs.iter().map(|f| f.highest).max().unwrap() + 1,
+                        base,
                         &uniform_for_placement,
                         &pairs_for_placement,
                         fs.iter().any(|f| f.needs_pool) && borrow_level != 2,
@@ -654,7 +693,9 @@ pub(super) fn translate_with_threads(
                     if say_borrows && fs.len() == 1 {
                         let f = &fs[0];
                         let count = result.iter().map(|(_, tr)| tr.count).max().unwrap_or(0);
-                        let n_homes = borrowed.as_ref().map_or(0, |b| b.homes.len());
+                        let n_homes = borrowed.as_ref().map_or(0, |b| {
+                            if b.enhanced { b.web_homes.len() } else { b.homes.len() }
+                        });
                         let pool_count = if f.needs_pool && borrow_level != 2 { 2 } else { 0 };
                         let gu = if gave_up.is_empty() {
                             "-".to_string()
@@ -724,9 +765,13 @@ pub(super) fn translate_with_threads(
                         }
                     } else if matches!(opts.borrow, 7 | 9) && alone {
                         let mut gave_up: Vec<String> = Vec::new();
+                        let mut plain_ok = false;
                         let plain_result = plain(&mut attempt, &gave_up);
-                        let normal = match plain_result {
-                            Ok(d) => Ok(d),
+                        let mut normal = match plain_result {
+                            Ok(d) => {
+                                plain_ok = true;
+                                Ok(d)
+                            }
                             Err(original_why) if original_why.0 == "more registers than there are" => {
                                 gave_up.push(original_why.0.clone());
                                 let original_msg = original_why.0.clone();
@@ -759,6 +804,45 @@ pub(super) fn translate_with_threads(
                             }
                             Err(err) => Err(err),
                         }?;
+                        if opts.occupancy && plain_ok {
+                            let f = fs[0];
+                            let info = info_sec[gslots[0]].map_or(&[][..], |ii| e.sections[ii].data.as_slice());
+                            let orig_warps = super::block_registers::occupancy_warps(f.registers, info);
+                            let mut best_warps = super::block_registers::occupancy_warps(normal[0].1.count, info);
+                            let has_local_frame = framed_slots.contains(&gslots[0])
+                                || f.src.iter().any(|d| matches!(d.mnemonic, "LDL" | "STL"));
+                            if best_warps < orig_warps
+                                && !has_local_frame
+                                && !relocations.contains_key(&indices[0])
+                                && f.tables.is_empty()
+                            {
+                                let same_keys = |cand: &[(usize, TransResult)]| -> bool {
+                                    let old = &normal[0].1.new_of;
+                                    let new = &cand[0].1.new_of;
+                                    old.len() == new.len() && old.keys().all(|offset| new.contains_key(offset))
+                                };
+                                let mut best: Option<Vec<(usize, TransResult)>> = None;
+                                if let Ok(cand) = attempt(true, 1, None, &gave_up) {
+                                    let cw = super::block_registers::occupancy_warps(cand[0].1.count, info);
+                                    if cw > best_warps && same_keys(&cand) {
+                                        best_warps = cw;
+                                        best = Some(cand);
+                                    }
+                                }
+                                if f.needs_pool
+                                    && best_warps < orig_warps
+                                    && let Ok(cand) = attempt(true, 2, None, &gave_up)
+                                {
+                                    let cw = super::block_registers::occupancy_warps(cand[0].1.count, info);
+                                    if cw > best_warps && same_keys(&cand) {
+                                        best = Some(cand);
+                                    }
+                                }
+                                if let Some(cand) = best {
+                                    normal = cand;
+                                }
+                            }
+                        }
                         if opts.borrow == 9 {
                             let f = fs[0];
                             let info = info_sec[gslots[0]].map_or(&[][..], |ii| e.sections[ii].data.as_slice());

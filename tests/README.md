@@ -298,7 +298,7 @@ Where the GPU scripts write:
   code: the validator does not read sm_80 code, `docs/validation.md`, section 8).
 - `controls.sh`: the validator objects to translations that are made wrong on purpose (the
   controls of `reference/controls.py`, each in a process of its own), in every cubin whose
-  translation a control changes but the cases looked at one by one (140 controls at 0.1.7; at
+  translation a control changes but the cases looked at one by one (142 controls with `VF_OCCUPANCY=1`; 140 at 0.1.7; at
   0.1.4: 113 controls, 110 objected to; `docs/validation.md`, section 3, says what the other three
   are).
 - `heldout-validate.sh`: the same, on a corpus kept apart from the one the rules were found on.
@@ -486,7 +486,7 @@ validator (in `toolkits/`), and the `vf` tool built (`cargo build --release -p v
 |---|---|---|---|
 | `compare.sh` | the Rust translator against the Python reference: bytes, maps, lives, refusals | seconds for the test kernels; a minute for PyTorch's 475 cubins with 48 processes | `reference/`, `vf` tool, cubins |
 | `validate-corpus.sh` | the independent validator over a corpus | a quarter of an hour for PyTorch's 475 cubins with 48 processes | `reference/`, `toolkits/`, cubins |
-| `controls.sh` | every control of the validator, in six passes | 40 minutes with 64 processes for the cubins it names | `reference/`, `toolkits/`, cubins |
+| `controls.sh` | every control of the validator, in eight passes (including `VF_OCCUPANCY=1`) | 40 minutes with 64 processes for the cubins it names | `reference/`, `toolkits/`, cubins |
 | `heldout-extract.sh` | extract the cubins of other libraries | minutes | `vf` tool, the libraries |
 | `heldout-validate.sh` | translate and validate the held-out corpus, keeping why each function is refused | an hour with 40 processes | `reference/`, `toolkits/`, the corpus |
 | `fuzz.py` | damaged cubins: the two translators must agree | two and a half minutes for 20,000 mutants with 20 processes | `reference/`, `vf` tool, small cubins |

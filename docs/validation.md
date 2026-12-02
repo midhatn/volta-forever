@@ -236,7 +236,7 @@ program and for one left under the kernel's own count alike. The validator works
 of the uniform registers itself, with those of the program's registers: the declared life must
 be the whole life (every instruction before or after which the uniform register holds something
 that may still be read, and every instruction that reads or writes it), and the homes of one
-uniform register are one register. And whatever is declared, nothing that the translation adds
+uniform register are one register (or, under `VF_OCCUPANCY=1`, one register per connected value-flow web: `HL` requires every live point without a dedicated register or frame slot to have a home, and `HC` independently checks that no CFG or exact-call value-flow edge changes a uniform register's home; `register_lives` also propagates caller-preserved registers into exact callees, and `R3b` excludes immediately-waited late reads from a register's wait set, covered by the `split_home` and `caller_live_in_callee` controls). And whatever is declared, nothing that the translation adds
 writes a home at an instruction of its declared life, but what the instruction that writes
 that uniform register became.
 

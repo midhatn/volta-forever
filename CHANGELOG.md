@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+### Added
+- `VF_OCCUPANCY=1` (opt-in, default off): recovers GV100 register-limited warp tiers lost during sm_75 machine-code translation by retrying zero-spill borrowing (levels 1 and 2) on the actual level-0 register count with value-flow web homes, exact-callee caller-live propagation, cost-ranked pool selection, narrowed per-register scoreboard waits, and straight-line late-read waits before subsequent program writes. Leaves all existing translations byte-identical when unset (`VF_OCCUPANCY` is keyed separately in the proxy cache and preserved under `VF_SAFE=1`). Independent validator rules (`HL` per-web, `HC` home-continuity, exact-callee caller-live propagation, and `R3b` immediate-late exclusion) and two new controls (`split_home`, `caller_live_in_callee`) cover it across eight `controls.sh` passes.
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

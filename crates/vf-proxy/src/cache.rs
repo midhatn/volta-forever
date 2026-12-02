@@ -1802,4 +1802,15 @@ mod tests {
         assert!(total <= 200, "total {total} > 200");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn policy_occupancy_separates_cache_keys() {
+        let img = b"sample-cubin-bytes";
+        let default = vf_adapt::Policy::default();
+        let occ = vf_adapt::Policy {
+            occupancy: true,
+            ..vf_adapt::Policy::default()
+        };
+        assert_ne!(cache_hash(img, &default), cache_hash(img, &occ));
+    }
 }
