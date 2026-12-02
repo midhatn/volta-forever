@@ -1014,6 +1014,26 @@ int main(int argc, char** argv) {
         test_output_as("k_uflo_imm", rm, tm, N * 4, want, (void*[]){&da, &n, &x}, 3);
     }
 
+    // k_upopc.cu: uniform population count (`UPOPC` -> `POPC`); each result also against what the
+    // CPU computes. k_upopc_imm is given x = 0xf0001234, the immediate that make_upopc_imm.py puts
+    // into its UPOPC in k_upopc.imm.sm75.cubin.
+    {
+        static uint32_t want[N];
+        int n = N, pc, a, b;
+        uint32_t mask = 0x13579bdfu, x = 0xf0001234u;
+        uint32_t pair_in = (uint32_t)GRID * 5u ^ mask;
+        CK(cuMemcpyHtoD_v2(da, ha, N * 4));
+        pc = __builtin_popcount((uint32_t)GRID + mask);
+        uflo_want(want, ha, pc & 31, pc & 7);
+        test_output_as("k_upopc_u32", rm, tm, N * 4, want, (void*[]){&da, &n, &mask}, 3);
+        a = __builtin_popcount(pair_in), b = __builtin_popcount(~pair_in);
+        uflo_want(want, ha, (a & 15) + (b & 15), a & 7);
+        test_output_as("k_upopc_pair", rm, tm, N * 4, want, (void*[]){&da, &n, &mask}, 3);
+        pc = __builtin_popcount(x);
+        uflo_want(want, ha, pc & 31, pc & 7);
+        test_output_as("k_upopc_imm", rm, tm, N * 4, want, (void*[]){&da, &n, &x}, 3);
+    }
+
     // k_switch.cu: jump tables (a table of code offsets in the constants, a branch through a register).
     {
         int n = N;

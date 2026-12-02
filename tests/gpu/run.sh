@@ -482,6 +482,7 @@ mc k_params 3
 mc k_uniform_math 2
 mc k_uimad 2
 mc k_uflo 4
+mc k_upopc 3
 mc k_switch 12
 mc k_memory 7
 mc k_convert 2
@@ -526,6 +527,18 @@ for borrow in "" 8; do
     log=$out/logs/translated-uflo-imm$borrow.log
     VF_BORROW=$borrow LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$G/translate/k_uflo.sm70.cubin" "$G/translate/k_uflo.imm.sm75.cubin" >"$log" 2>&1
     check "translated-uflo-imm${borrow:+-borrow$borrow}" "SUMMARY: 4 PASS, 0 FAIL"
+done
+# UPOPC becomes POPC (MIO_FAST / LATE) and must announce its borrowed write scoreboard and wait.
+log=$out/logs/translated-upopc-borrow8.log
+VF_BORROW=8 LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$out/translate/k_upopc.sm70.cubin" "$out/translate/k_upopc.sm75.cubin" >"$log" 2>&1
+check translated-upopc-borrow8 "SUMMARY: 3 PASS, 0 FAIL" "3 kernels with emulated instructions were given to the program"
+# The immediate form of UPOPC (upopc__URuIUR_URIR), which compilers do not write: k_upopc_imm with
+# the value of its argument put into its UPOPC (make_upopc_imm.py), against the native sm_70 build
+# and what the CPU computes, by default and with every uniform register in local memory.
+for borrow in "" 8; do
+    log=$out/logs/translated-upopc-imm$borrow.log
+    VF_BORROW=$borrow LD_LIBRARY_PATH=$proxy VF_LOG_LEVEL=1 "$out/bin/diffrun" "$G/translate/k_upopc.sm70.cubin" "$G/translate/k_upopc.imm.sm75.cubin" >"$log" 2>&1
+    check "translated-upopc-imm${borrow:+-borrow$borrow}" "SUMMARY: 3 PASS, 0 FAIL"
 done
 
 

@@ -179,6 +179,12 @@ with register or 32-bit uniform immediate source) map to Volta `FLO` (`flo__RRR_
 `FLO` of a constant and write no `UFLO` of an immediate: `k_uflo.imm.sm75.cubin` has two, put
 into nvcc's code by `tests/kernels/translate/make_uflo_imm.py`, and runs on a V100 against its
 native build (`tests/gpu/run.sh`).
+Uniform population-count instructions (`upopc__URURUR_URUUR` and `upopc__URuIUR_URIR`,
+with register or 32-bit uniform immediate source) map to Volta `POPC` (`popc__RRR_RRR` and
+`popc__RuIR_RIR`, verified against nvdisasm in `crates/vf-sass/src/rule.rs`). As with `UFLO`,
+compilers fold `POPC` of a constant: `k_upopc.imm.sm75.cubin` puts an immediate into `k_upopc_imm`
+(`tests/kernels/translate/make_upopc_imm.py`), and `k_upopc.cu` runs on a V100 against its native
+build and the CPU (`tests/gpu/run.sh`).
 
 An instruction with a uniform operand (a load at `[R4 + UR6 + 0x10]`, a
 comparison against UR2) is rewritten to the sm_70 form with an ordinary
@@ -919,10 +925,10 @@ of 10 and 15 cycles on the `FLO` (pull request #22's measurement). Both translat
 the translation of a rule (`translate_rule` in `crates/vf-sass/src/translate/matrix.rs`,
 `reference/translate.py`).
 
-Of the 17 rules of `reference/rules-sm75.tsv` whose sm_70 instruction writes late, 14 come from
+Of the 19 rules of `reference/rules-sm75.tsv` whose sm_70 instruction writes late, 14 come from
 an instruction that writes late too, whose register is never borrowed when it names no
-scoreboard: their translations are as they were. The other three are the two of `UFLO` and
-`s2ur_` -> `s2r_`, and an `S2UR` is concerned only where it names no write scoreboard: native
+scoreboard: their translations are as they were. The other five are the two of `UFLO`, the two of
+`UPOPC`, and `s2ur_` -> `s2r_`, and an `S2UR` is concerned only where it names no write scoreboard: native
 code gives every one a scoreboard (the 3,114 of PyTorch's 475 sm_75 cubins and the 18,687 of the
 held-out corpus). On the code at hand, only the functions with `UFLO` are translated otherwise:
 differential runs of both corpora against the translator without the change, at the default and

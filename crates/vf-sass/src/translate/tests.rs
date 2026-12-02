@@ -2674,3 +2674,220 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
         }
     }
 }
+
+/// `UPOPC` (`upopc__URURUR_URUUR` and `upopc__URuIUR_URIR`, `UDP` on Turing) translates to Volta
+/// `POPC` (`MIO_FAST` on Volta): because `UPOPC` had no write scoreboard on `sm_75`, every borrow
+/// mode (`0`, `1`, `8`) announces `WRITE_BARRIER = ARRIVES`, keeps `READ_BARRIER = 5` (distinct
+/// from `ARRIVES`), and waits on `ARRIVES` at the next instruction with `stall >= 2`.
+#[test]
+fn upopc_translates_and_announces_writes() {
+    let original = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/kernels/translate/k_upopc.sm75.cubin"
+    ));
+
+    let mut dec70 = Decoder::new(70);
+    for borrow in [0u32, 1u32, 8u32] {
+        let opts = Options {
+            borrow,
+            ..Options::default()
+        };
+        let res = translate_with_options(original, true, &opts).unwrap();
+        assert!(
+            res.report.iter().all(|f| f.refused.is_none()),
+            "borrow={borrow} refused: {:?}",
+            res.report
+        );
+        let elf_out = crate::elf::Elf::parse(&res.bytes).unwrap();
+        let map = res.map.unwrap();
+        let lives = res.lives.unwrap();
+        for (fname, origin) in [
+            ("k_upopc_u32", 0x50u64),
+            ("k_upopc_pair", 0x70u64),
+            ("k_upopc_pair", 0x80u64),
+            ("k_upopc_imm", 0x20u64),
+        ] {
+            if borrow == 8 {
+                assert!(
+                    lives.iter().any(|(f, _, _, kind, _)| f == fname && *kind == "slot"),
+                    "expected level-3 slot in {fname} under borrow={borrow}"
+                );
+            }
+            let code = &elf_out.sections[elf_out.section(&format!(".text.{fname}")).unwrap()].data;
+            let (_, new, _, _) = map
+                .iter()
+                .find(|(f, _, old, what)| f == fname && *old == origin && what == "ordinary registers")
+                .unwrap();
+            let at = *new as usize;
+            let w = u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
+            let d = dec70.decode(w).unwrap();
+            assert_eq!(d.name, "popc__RRR_RRR", "borrow={borrow} {fname}@0x{origin:x}");
+            assert_eq!(
+                (w >> WRITE_BARRIER) & 7,
+                u128::from(ARRIVES),
+                "missing ARRIVES write barrier at borrow={borrow} {fname}@0x{origin:x}"
+            );
+            assert_eq!(
+                (w >> READ_BARRIER) & 7,
+                5,
+                "expected READ_BARRIER=5 distinct from ARRIVES at borrow={borrow} {fname}@0x{origin:x}"
+            );
+            assert!(
+                stall_of(w) >= 2,
+                "expected stall >= 2 before next wait on ARRIVES at borrow={borrow} {fname}@0x{origin:x}"
+            );
+            let next = u128::from_le_bytes(code[at + 16..at + 32].try_into().unwrap());
+            assert_ne!(
+                ((next >> WAIT) & 63) & (1u128 << ARRIVES),
+                0,
+                "next instruction must wait on ARRIVES at borrow={borrow} {fname}@0x{origin:x}"
+            );
+        }
+    }
+}
+
+/// Immediate (`upopc__URuIUR_URIR`), bitwise-inverted (`~URb`), and `URZ` forms of `UPOPC`:
+/// immediate and `URZ` inputs do not read a uniform register stand-in (`READ_BARRIER = 7`),
+/// `~URb` keeps its invert bit and `READ_BARRIER = 5`, real register destinations (`Rd != RZ`)
+/// get `WRITE_BARRIER = ARRIVES` with the next instruction waiting on `ARRIVES`, and `URd = URZ`
+/// keeps `WRITE_BARRIER = 7`.
+#[test]
+fn upopc_imm_invert_and_urz_forms_announce_write_without_read_barrier() {
+    let template = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/kernels/translate/k_upopc.sm75.cubin"
+    ));
+    let mut dec70 = Decoder::new(70);
+    let orig_word = 0x000fc80008000000_00000004000672bf_u128;
+    let imm_word = 0x000fc40008000000_12345678000678bf_u128;
+    let inv_word = 0x000fc80008000000_80000004000672bf_u128;
+    let urz_word = 0x000fc40008000000_0000003f000672bf_u128;
+    let urz_dest_word = (urz_word & !(0x3fu128 << 16)) | (0x3fu128 << 16);
+    for (label, replacement, expected_class, expected_wb, expected_rb) in [
+        ("uImm", imm_word, "popc__RuIR_RIR", u128::from(ARRIVES), 7u128),
+        ("~URb", inv_word, "popc__RRR_RRR", u128::from(ARRIVES), 5u128),
+        ("URZ", urz_word, "popc__RRR_RRR", u128::from(ARRIVES), 7u128),
+        ("URd=URZ", urz_dest_word, "popc__RRR_RRR", 7u128, 7u128),
+    ] {
+        let mut input = crate::elf::Elf::parse(template).unwrap();
+        let sec = input.section(".text.k_upopc_u32").unwrap();
+        let bytes = &mut input.sections[sec].data;
+        assert_eq!(&bytes[0x50..0x60], &orig_word.to_le_bytes());
+        bytes[0x50..0x60].copy_from_slice(&replacement.to_le_bytes());
+        let modified = input.write();
+
+        for borrow in [0u32, 8u32] {
+            let res = translate_with_options(
+                &modified,
+                true,
+                &Options {
+                    borrow,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                res.report.iter().all(|f| f.refused.is_none()),
+                "{label} borrow={borrow}: {:?}",
+                res.report
+            );
+            let eo = crate::elf::Elf::parse(&res.bytes).unwrap();
+            let co = &eo.sections[eo.section(".text.k_upopc_u32").unwrap()].data;
+            let (_, new, _, _) = res
+                .map
+                .unwrap()
+                .into_iter()
+                .find(|(f, _, o, what)| f == "k_upopc_u32" && *o == 0x50 && what == "ordinary registers")
+                .unwrap();
+            let at = new as usize;
+            let w = u128::from_le_bytes(co[at..at + 16].try_into().unwrap());
+            assert_eq!(dec70.decode(w).unwrap().name, expected_class);
+            assert_eq!((w >> WRITE_BARRIER) & 7, expected_wb, "{label} borrow={borrow} wb");
+            assert_eq!((w >> READ_BARRIER) & 7, expected_rb, "{label} borrow={borrow} rb");
+            if label == "~URb" {
+                assert_ne!((w >> 63) & 1, 0, "{label} borrow={borrow} invert bit lost");
+            }
+            if expected_wb != 7 {
+                assert!(stall_of(w) >= 2, "{label} borrow={borrow} stall");
+                let next = u128::from_le_bytes(co[at + 16..at + 32].try_into().unwrap());
+                assert_ne!(
+                    ((next >> WAIT) & 63) & (1u128 << ARRIVES),
+                    0,
+                    "{label} borrow={borrow} next wait"
+                );
+            }
+        }
+    }
+}
+
+/// `k_upopc.imm.sm75.cubin` (`tests/kernels/translate/make_upopc_imm.py`, from the compiler's
+/// `k_upopc.sm75.cubin`) is the immediate form of `UPOPC` in a whole kernel: the `UPOPC` of
+/// `k_upopc_imm` reads 0xf0001234 in place of the uniform register that holds the kernel's
+/// argument, and no other byte differs. It becomes `POPC` of that immediate, which reads no
+/// register and says when it writes (ARRIVES), with the next instruction waiting for it, at every
+/// borrow mode. The kernel runs on a V100 against its native build and the CPU
+/// (`translated-upopc-imm`).
+#[test]
+fn the_immediate_form_of_upopc_is_translated_in_a_whole_kernel() {
+    const X: u128 = 0xf000_1234;
+    let compiled = include_bytes!("../../../../tests/kernels/translate/k_upopc.sm75.cubin");
+    let made = include_bytes!("../../../../tests/kernels/translate/k_upopc.imm.sm75.cubin");
+    let text = |data: &[u8]| {
+        let elf = crate::elf::Elf::parse(data).unwrap();
+        elf.sections[elf.section(".text.k_upopc_imm").unwrap()].data.clone()
+    };
+    let (before, after) = (text(compiled), text(made));
+    let word = |code: &[u8], at: usize| u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
+    let differ: Vec<usize> = compiled
+        .iter()
+        .zip(made.iter())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!((compiled.len(), differ.len()), (made.len(), 4), "{differ:?}");
+    let mut dec75 = Decoder::new(75);
+    let (old, new) = (word(&before, 0x20), word(&after, 0x20));
+    assert_eq!(dec75.decode(old).unwrap().name, "upopc__URURUR_URUUR");
+    assert_eq!(dec75.decode(new).unwrap().name, "upopc__URuIUR_URIR");
+    assert_eq!((new >> 32) & 0xffff_ffff, X);
+    assert_eq!(
+        new >> 64,
+        old >> 64,
+        "the modifiers and the control bits are the compiler's"
+    );
+    let mut dec70 = Decoder::new(70);
+    for borrow in [BORROW_DEFAULT, 0, 1, 3, 8] {
+        let opts = Options {
+            borrow,
+            ..Options::default()
+        };
+        let result = translate_with_options(made, true, &opts).unwrap();
+        assert!(
+            result.report.iter().all(|function| function.refused.is_none()),
+            "VF_BORROW={borrow}"
+        );
+        let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let code = &out.sections[out.section(".text.k_upopc_imm").unwrap()].data;
+        let map = result.map.unwrap();
+        let (_, new, _, _) = map
+            .iter()
+            .find(|(f, _, old, what)| f == "k_upopc_imm" && *old == 0x20 && what == "ordinary registers")
+            .unwrap();
+        let w = word(code, *new as usize);
+        assert_eq!(
+            dec70.decode(w).unwrap().name,
+            "popc__RuIR_RIR",
+            "VF_BORROW={borrow} +0x20"
+        );
+        assert_eq!((w >> 32) & 0xffff_ffff, X);
+        assert_eq!(
+            (w >> WRITE_BARRIER) & 7,
+            u128::from(ARRIVES),
+            "VF_BORROW={borrow} +0x20"
+        );
+        assert_eq!((w >> READ_BARRIER) & 7, 7, "VF_BORROW={borrow} +0x20");
+        let next = word(code, *new as usize + 16);
+        assert_ne!((next >> WAIT) & (1 << ARRIVES), 0, "VF_BORROW={borrow} +0x20");
+    }
+}
