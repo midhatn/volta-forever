@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+### Changed
+
+- Integer MMA lowering (`mma.m8n8k16`, `mma.m16n8k16`, `mma.m16n8k32`) caches an immutable `ldmatrix` A-row operand via a single `ld.volatile.shared.v4.u32` recalled as `Form::Row` when all integer products reading it form a contiguous straight-line run of three or more products and backward CFG liveness (including remembered B-column gathers and cached rows) fits within Volta's per-thread register ceiling (`.maxntid`, `.minnctapersm`, `.maxnreg`, or 255). Contiguous A-outer tiles and cuSPARSE CUTLASS `EllGemm` kernels eliminate redundant shared-memory reloads while lowering registers or eliminating spills; interleaved B-outer loops (such as llama.cpp MMQ), fewer than three uses, and saturated kernels stay byte-identical to `0.1.7` with no adaptation-time regression.
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

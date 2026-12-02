@@ -4610,3 +4610,205 @@ fn function_level_shared_declaration_holds_from_its_place_in_the_text() {
         assert_eq!(count(s, ", 15;"), checks, "{what}:\n{s}");
     }
 }
+
+#[test]
+fn contiguous_integer_ldmatrix_rows_cache_within_liveness_ceiling() {
+    // 1x4 contiguous A-outer tile: all 4 A-row fragments are used by 4 back-to-back products
+    // within Volta's register ceiling -> loaded once each with `ld.volatile.shared.v4.u32` (4
+    // loads instead of 16, 0 non-volatile loads).
+    let tile_1x4 = format!(
+        "{{\n{DECLARED}\t.reg .b32 %b<8>, %d<16>;\n\t{LD}.x4.b16 {{%r1, %r2, %r3, %r4}}, [%rd1];\n\
+         \t{A_S8_K32} {{%d0, %d1, %d2, %d3}}, {{%r1, %r2, %r3, %r4}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};\n\
+         \t{A_S8_K32} {{%d4, %d5, %d6, %d7}}, {{%r1, %r2, %r3, %r4}}, {{%b2, %b3}}, {{%d4, %d5, %d6, %d7}};\n\
+         \t{A_S8_K32} {{%d8, %d9, %d10, %d11}}, {{%r1, %r2, %r3, %r4}}, {{%b4, %b5}}, {{%d8, %d9, %d10, %d11}};\n\
+         \t{A_S8_K32} {{%d12, %d13, %d14, %d15}}, {{%r1, %r2, %r3, %r4}}, {{%b6, %b7}}, {{%d12, %d13, %d14, %d15}};\n\tret;\n}}"
+    );
+    let lowered_1x4 = lower_aligned(&tile_1x4);
+    assert_eq!(count(&lowered_1x4, "ld.shared.v4.u32 "), 0, "{lowered_1x4}");
+    assert_eq!(count(&lowered_1x4, "ld.volatile.shared.v4.u32 "), 4, "{lowered_1x4}");
+    assert_eq!(count(&lowered_1x4, "dp4a.s32.s32 "), 128);
+    assert_eq!(undeclared(&lowered_1x4), Vec::<String>::new());
+
+    // Low-reuse 1x2 tile (< 3 products): stays reloaded per product (8 volatile loads).
+    let tile_1x2 = format!(
+        "{{\n{DECLARED}\t.reg .b32 %b<4>, %d<8>;\n\t{LD}.x4.b16 {{%r1, %r2, %r3, %r4}}, [%rd1];\n\
+         \t{A_S8_K32} {{%d0, %d1, %d2, %d3}}, {{%r1, %r2, %r3, %r4}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};\n\
+         \t{A_S8_K32} {{%d4, %d5, %d6, %d7}}, {{%r1, %r2, %r3, %r4}}, {{%b2, %b3}}, {{%d4, %d5, %d6, %d7}};\n\tret;\n}}"
+    );
+    let lowered_1x2 = lower_aligned(&tile_1x2);
+    assert_eq!(count(&lowered_1x2, "ld.shared.v4.u32 "), 0, "{lowered_1x2}");
+    assert_eq!(count(&lowered_1x2, "ld.volatile.shared.v4.u32 "), 8, "{lowered_1x2}");
+    assert_eq!(undeclared(&lowered_1x2), Vec::<String>::new());
+
+    // Interleaved B-outer tile (llama.cpp MMQ order: A[0], A[1], A[2] repeated for each B[j]):
+    // non-contiguous A uses stay reloaded per product (3 * 3 * 4 = 36 volatile loads, 0 cached).
+    let mut b_outer = String::from("{\n\t.reg .b32 %a<12>, %b<6>, %d<36>;\n\t.reg .b64 %rd1;\n");
+    for i in 0..3 {
+        let base = 4 * i;
+        b_outer.push_str(&format!(
+            "\t{LD}.x4.b16 {{%a{}, %a{}, %a{}, %a{}}}, [%rd1+{}];\n",
+            base,
+            base + 1,
+            base + 2,
+            base + 3,
+            i * 64
+        ));
+    }
+    for j in 0..3 {
+        for i in 0..3 {
+            let a = 4 * i;
+            let b = 2 * j;
+            let d = 4 * (3 * j + i);
+            b_outer.push_str(&format!(
+                "\t{A_S8_K32} {{%d{}, %d{}, %d{}, %d{}}}, {{%a{}, %a{}, %a{}, %a{}}}, {{%b{}, %b{}}}, {{%d{}, %d{}, %d{}, %d{}}};\n",
+                d, d + 1, d + 2, d + 3, a, a + 1, a + 2, a + 3, b, b + 1, d, d + 1, d + 2, d + 3
+            ));
+        }
+    }
+    b_outer.push_str("\tret;\n}");
+    let lowered_b_outer = lower_aligned(&b_outer);
+    assert_eq!(count(&lowered_b_outer, "ld.shared.v4.u32 "), 0);
+    assert_eq!(
+        count(&lowered_b_outer, "ld.volatile.shared.v4.u32 "),
+        36,
+        "{lowered_b_outer}"
+    );
+    assert_eq!(undeclared(&lowered_b_outer), Vec::<String>::new());
+
+    // Contiguous A-outer 10x3 tile (40 A-row fragments in one segment, peak concurrent = 4):
+    // no fixed cap of 8; liveness stays under 255, so all 40 cache (40 volatile loads instead of 120).
+    let mut seq = String::from("{\n\t.reg .b32 %a<40>, %b<6>, %d<120>;\n\t.reg .b64 %rd1;\n");
+    for m in 0..10 {
+        let base = 4 * m;
+        seq.push_str(&format!(
+            "\t{LD}.x4.b16 {{%a{}, %a{}, %a{}, %a{}}}, [%rd1+{}];\n",
+            base,
+            base + 1,
+            base + 2,
+            base + 3,
+            m * 64
+        ));
+    }
+    for m in 0..10 {
+        let a = 4 * m;
+        for n in 0..3 {
+            let b = 2 * n;
+            let d = 4 * (3 * m + n);
+            seq.push_str(&format!(
+                "\t{A_S8_K32} {{%d{}, %d{}, %d{}, %d{}}}, {{%a{}, %a{}, %a{}, %a{}}}, {{%b{}, %b{}}}, {{%d{}, %d{}, %d{}, %d{}}};\n",
+                d, d + 1, d + 2, d + 3, a, a + 1, a + 2, a + 3, b, b + 1, d, d + 1, d + 2, d + 3
+            ));
+        }
+    }
+    seq.push_str("\tret;\n}");
+    let seq_lowered = lower_aligned(&seq);
+    assert_eq!(count(&seq_lowered, "ld.shared.v4.u32 "), 0, "{seq_lowered}");
+    assert_eq!(count(&seq_lowered, "ld.volatile.shared.v4.u32 "), 40, "{seq_lowered}");
+    assert_eq!(undeclared(&seq_lowered), Vec::<String>::new());
+
+    // High-pressure contiguous tile whose live GPRs across the span exceed 255:
+    // liveness rejects caching so the function does not spill further (16 volatile loads).
+    let mut high_pressure = String::from("{\n\t.reg .b32 %a<4>, %b<8>, %d<16>, %x<230>;\n\t.reg .b64 %rd1, %rd2;\n");
+    for k in 0..230 {
+        high_pressure.push_str(&format!("\tmov.u32 %x{k}, {k};\n"));
+    }
+    high_pressure.push_str(&format!("\t{LD}.x4.b16 {{%a0, %a1, %a2, %a3}}, [%rd1];\n"));
+    for n in 0..4 {
+        let b = 2 * n;
+        let d = 4 * n;
+        high_pressure.push_str(&format!(
+            "\t{A_S8_K32} {{%d{}, %d{}, %d{}, %d{}}}, {{%a0, %a1, %a2, %a3}}, {{%b{}, %b{}}}, {{%d{}, %d{}, %d{}, %d{}}};\n",
+            d, d + 1, d + 2, d + 3, b, b + 1, d, d + 1, d + 2, d + 3
+        ));
+    }
+    for k in 0..230 {
+        high_pressure.push_str(&format!("\tst.global.u32 [%rd2+{}], %x{k};\n", k * 4));
+    }
+    high_pressure.push_str("\tret;\n}");
+    let hp_lowered = lower_aligned(&high_pressure);
+    assert_eq!(count(&hp_lowered, "ld.volatile.shared.v4.u32 "), 16, "{hp_lowered}");
+    assert_eq!(undeclared(&hp_lowered), Vec::<String>::new());
+
+    // Branch inside the contiguous span breaks straight-line caching -> reloads per product (12 loads).
+    let branched = format!(
+        "{{\n{DECLARED}\t.reg .pred %p1;\n\t.reg .b32 %b<6>, %d<12>;\n\t{LD}.x4.b16 {{%r1, %r2, %r3, %r4}}, [%rd1];\n\
+         \t{A_S8_K32} {{%d0, %d1, %d2, %d3}}, {{%r1, %r2, %r3, %r4}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};\n\
+         \t@%p1 bra $done;\n\
+         \t{A_S8_K32} {{%d4, %d5, %d6, %d7}}, {{%r1, %r2, %r3, %r4}}, {{%b2, %b3}}, {{%d4, %d5, %d6, %d7}};\n\
+         \t{A_S8_K32} {{%d8, %d9, %d10, %d11}}, {{%r1, %r2, %r3, %r4}}, {{%b4, %b5}}, {{%d8, %d9, %d10, %d11}};\n\
+         $done:\n\tret;\n}}"
+    );
+    let br_lowered = lower_aligned(&branched);
+    assert_eq!(count(&br_lowered, "ld.volatile.shared.v4.u32 "), 12, "{br_lowered}");
+    assert_eq!(undeclared(&br_lowered), Vec::<String>::new());
+
+    // With aligned_rows = false, row caching is inactive and operands gather via shuffles.
+    let unaligned = lower(&tile_1x4);
+    assert_eq!(count(&unaligned, "ld.volatile.shared.v4.u32 "), 0, "{unaligned}");
+}
+
+#[test]
+fn row_cache_respects_kernel_launch_bounds_register_ceiling() {
+    let make_body = |extra: usize| {
+        format!(
+            "{{\n\t.reg .b32 %a<4>, %b<8>, %d<16>, %x<{extra}>;\n\t.reg .b64 %rd1, %rd2;\n\
+             {}\t{LD}.x4.b16 {{%a0, %a1, %a2, %a3}}, [%rd1];\n\
+             \t{A_S8_K32} {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};\n\
+             \t{A_S8_K32} {{%d4, %d5, %d6, %d7}}, {{%a0, %a1, %a2, %a3}}, {{%b2, %b3}}, {{%d4, %d5, %d6, %d7}};\n\
+             \t{A_S8_K32} {{%d8, %d9, %d10, %d11}}, {{%a0, %a1, %a2, %a3}}, {{%b4, %b5}}, {{%d8, %d9, %d10, %d11}};\n\
+             \t{A_S8_K32} {{%d12, %d13, %d14, %d15}}, {{%a0, %a1, %a2, %a3}}, {{%b6, %b7}}, {{%d12, %d13, %d14, %d15}};\n\
+             {}\tret;\n}}",
+            (0..extra)
+                .map(|k| format!("\tmov.u32 %x{k}, {k};\n"))
+                .collect::<String>(),
+            (0..extra)
+                .map(|k| format!("\tst.global.u32 [%rd2+{}], %x{k};\n", k * 4))
+                .collect::<String>(),
+        )
+    };
+    let body_40 = make_body(40);
+    let body_70 = make_body(70);
+    let opts = Options {
+        aligned_rows: true,
+        ..Options::default()
+    };
+    let make_mod = |directives: &str, body: &str| {
+        format!(".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{directives}{body}\n")
+    };
+
+    // Unconstrained (255-reg ceiling): ~139 estimated regs fits -> cached (4 volatile loads).
+    let (open_out, _) = crate::lower_to_volta_with(make_mod("", &body_70).as_bytes(), opts);
+    assert_eq!(
+        count(std::str::from_utf8(&open_out).unwrap(), "ld.volatile.shared.v4.u32 "),
+        4
+    );
+
+    // .maxntid 512 (default 1 CTA/SM -> 128 regs/thread on Volta): ~109 fits (4 loads), ~139 exceeds (16 loads).
+    let (fit_512, _) = crate::lower_to_volta_with(make_mod(".maxntid 512\n", &body_40).as_bytes(), opts);
+    assert_eq!(
+        count(std::str::from_utf8(&fit_512).unwrap(), "ld.volatile.shared.v4.u32 "),
+        4
+    );
+    let (over_512, _) = crate::lower_to_volta_with(make_mod(".maxntid 512\n", &body_70).as_bytes(), opts);
+    assert_eq!(
+        count(std::str::from_utf8(&over_512).unwrap(), "ld.volatile.shared.v4.u32 "),
+        16
+    );
+
+    // .maxntid 256, 1, 1 + .minnctapersm 4 implies 64 regs/thread -> blocks ~109 (16 loads).
+    let (tight_out, _) = crate::lower_to_volta_with(
+        make_mod(".maxntid 256, 1, 1\n.minnctapersm 4\n", &body_40).as_bytes(),
+        opts,
+    );
+    assert_eq!(
+        count(std::str::from_utf8(&tight_out).unwrap(), "ld.volatile.shared.v4.u32 "),
+        16
+    );
+
+    // .maxnreg 96 directly caps registers at 96 -> blocks ~109 (16 loads).
+    let (maxnreg_out, _) = crate::lower_to_volta_with(make_mod(".maxnreg 96\n", &body_40).as_bytes(), opts);
+    assert_eq!(
+        count(std::str::from_utf8(&maxnreg_out).unwrap(), "ld.volatile.shared.v4.u32 "),
+        16
+    );
+}

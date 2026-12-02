@@ -482,8 +482,15 @@ the layer keeps only the address of the row and loads the 16 bytes at each produ
 This frees the four gathered registers and eliminates stack spills: the integer kernels of
 llama.cpp's q6_K format dropped from 3.95 times the native `dp4a` kernel's time to 1.88
 (measured 2026-11-16 with llama.cpp's `test-backend-ops perf`, `tests/gpu/llamacpp-ops.sh`).
-It takes `VF_ALIGNED_ROWS` on (the default, section 3); with `VF_ALIGNED_ROWS=0` the row is
-gathered by shuffles.
+When all integer products reading an A operand form a contiguous straight-line run of three
+or more products (no intervening product of another A operand, branch, or scope boundary)
+and backward CFG liveness of the function — accounting for remembered B-column gathers and
+the cached row registers — fits within Volta's per-thread register ceiling (`.maxntid`,
+`.minnctapersm`, `.maxnreg`, or 255), the row is loaded once with `ld.volatile.shared.v4.u32`
+and recalled as `Form::Row` across that run. Interleaved B-outer loops (such as llama.cpp's
+MMQ kernels), fewer than three uses, and already-saturated kernels continue to reload per
+product. It takes `VF_ALIGNED_ROWS` on (the default, section 3); with `VF_ALIGNED_ROWS=0`
+the row is gathered by shuffles.
 
 **Test cases.** `tests/gpu/run.sh`: `tensor-core` (integer kernels among the 37),
 `ampere` (31 kernels, 0 wrong).

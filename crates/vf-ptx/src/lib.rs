@@ -317,6 +317,93 @@ fn cluster_directives(text: &[u8], function: &Function) -> Vec<std::ops::Range<u
 
 use scan::{skip_comment, skip_string};
 
+/// Volta (sm_70) per-thread register ceiling implied by `.maxntid`, `.minnctapersm`, and
+/// `.maxnreg` performance directives on a kernel signature, or 255 when unconstrained.
+fn register_limit(header: &[u8], entry: bool) -> usize {
+    const VOLTA_MAX_REGS: usize = 255;
+    const VOLTA_REGS_PER_SM: usize = 65_536;
+    if !entry {
+        return VOLTA_MAX_REGS;
+    }
+    let mut max_threads: Option<usize> = None;
+    let mut min_ctas: usize = 1;
+    let mut limit = VOLTA_MAX_REGS;
+    let mut at = 0usize;
+
+    let parse_uints = |mut pos: usize, max_count: usize| -> Vec<usize> {
+        let mut nums = Vec::new();
+        while pos < header.len() && nums.len() < max_count {
+            if let Some(end) = skip_comment(header, pos) {
+                pos = end;
+            } else if header[pos].is_ascii_whitespace() || header[pos] == b',' {
+                pos += 1;
+            } else if header[pos].is_ascii_digit() {
+                let end = pos + header[pos..].iter().take_while(|b| b.is_ascii_digit()).count();
+                if let Ok(text) = std::str::from_utf8(&header[pos..end])
+                    && let Ok(val) = text.parse::<usize>()
+                {
+                    nums.push(val);
+                }
+                pos = end;
+            } else {
+                break;
+            }
+        }
+        nums
+    };
+
+    while at < header.len() {
+        if let Some(end) = skip_comment(header, at) {
+            at = end;
+        } else if header[at] == b'"' {
+            at = skip_string(header, at);
+        } else if header[at] == b'(' {
+            at = matching(header, at).map_or(header.len(), |end| end + 1);
+        } else if is_name_byte(header[at]) {
+            let end = at + header[at..].iter().take_while(|&&b| is_name_byte(b)).count();
+            match &header[at..end] {
+                b".maxntid" => {
+                    let dims = parse_uints(end, 3);
+                    if !dims.is_empty() {
+                        let prod = dims.into_iter().fold(1usize, usize::saturating_mul);
+                        if prod > 0 {
+                            max_threads = Some(prod);
+                        }
+                    }
+                }
+                b".minnctapersm" => {
+                    if let Some(&val) = parse_uints(end, 1).first()
+                        && val > 0
+                    {
+                        min_ctas = val;
+                    }
+                }
+                b".maxnreg" => {
+                    if let Some(&val) = parse_uints(end, 1).first()
+                        && val > 0
+                    {
+                        limit = limit.min(val);
+                    }
+                }
+                _ => {}
+            }
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+
+    if let Some(threads) = max_threads {
+        let warps = threads.div_ceil(32).saturating_mul(min_ctas);
+        if warps > 0 {
+            let per_thread = VOLTA_REGS_PER_SM / (warps.saturating_mul(32)).max(1);
+            let rounded = (per_thread / 8) * 8;
+            limit = limit.min(rounded);
+        }
+    }
+    limit
+}
+
 /// Position of the bracket that closes the one at `open` (`(`/`)` or `{`/`}`), comments and
 /// string literals skipped.
 fn matching(text: &[u8], open: usize) -> Option<usize> {
@@ -654,6 +741,7 @@ struct LowerTarget<'a> {
     function: &'a Function,
     cluster: Vec<std::ops::Range<usize>>,
     body: &'a [u8],
+    header: &'a [u8],
 }
 
 struct LoweredTarget {
@@ -671,7 +759,11 @@ fn lower_single_target(
     let lowered = if target.cluster.is_empty() {
         std::str::from_utf8(target.body)
             .map_err(|_| lower::Unsupported("not text".to_string()))
-            .and_then(|body| lower::body_reporting_shared(body, outside, shared_aligned, address_bits, options))
+            .and_then(|body| {
+                lower::body_reporting_with_limit(body, outside, shared_aligned, address_bits, options, || {
+                    register_limit(target.header, target.function.entry)
+                })
+            })
     } else {
         Err(lower::Unsupported(
             "the kernel asks for a cluster of blocks, which this GPU does not have".to_string(),
@@ -799,6 +891,7 @@ fn lower_to_volta_inner(text: &[u8], options: lower::Options, max_threads: Optio
             function,
             cluster,
             body,
+            header: &text[function.name.end..function.body.start],
         });
     }
     if targets.is_empty() {

@@ -126,6 +126,7 @@ mod parse;
 mod plain;
 mod plan;
 mod products;
+mod row_cache;
 mod scaled;
 #[cfg(test)]
 mod tests;
@@ -440,6 +441,17 @@ pub(crate) fn body_reporting_shared(
     address_bits: u32,
     options: Options,
 ) -> Result<(String, Counts, Vec<String>), Unsupported> {
+    body_reporting_with_limit(text, outside, shared_aligned, address_bits, options, || 255)
+}
+
+pub(crate) fn body_reporting_with_limit(
+    text: &str,
+    outside: &[String],
+    shared_aligned: &HashMap<String, u64>,
+    address_bits: u32,
+    options: Options,
+    reg_limit: impl FnOnce() -> usize,
+) -> Result<(String, Counts, Vec<String>), Unsupported> {
     // Comments go first. Everything below reads statements as text (the names that a
     // directive declares, the operands of an instruction), and a comment inside a statement
     // would be read with the rest: `.reg .b32 %d<4> /* four */;` was not taken for a family,
@@ -512,7 +524,7 @@ pub(crate) fn body_reporting_shared(
         wide_registers: 0,
         half_registers: 0,
         lane: Vec::new(),
-        plan: Plan::new(text, &items, options, shared_aligned),
+        plan: Plan::new(text, &items, options, shared_aligned, reg_limit),
         loaded: HashMap::new(),
         filled: HashSet::new(),
         remembered: HashMap::new(),

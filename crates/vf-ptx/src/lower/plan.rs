@@ -37,6 +37,9 @@ pub(super) struct Plan<'a> {
     pub(super) columns: HashSet<&'a str>,
     /// A operands of integer products whose row every product loads from shared memory.
     pub(super) row: HashSet<&'a str>,
+    /// Contiguously reused A operands in `row` cached once via `ld.volatile.shared.v4.u32` and
+    /// recalled as `Form::Row` where the function's liveness stays within Volta's register ceiling.
+    pub(super) cached_row: HashSet<&'a str>,
     /// Registers that some statement reads in Turing layout.
     pub(super) plain: HashSet<&'a str>,
     /// Registers that hold all ones wherever they are read: the only statement of the function that
@@ -118,6 +121,7 @@ impl<'a> Plan<'a> {
         items: &[scan::Item],
         options: Options,
         shared_aligned: &HashMap<String, u64>,
+        reg_limit: impl FnOnce() -> usize,
     ) -> Plan<'a> {
         const TRIGGERS: [&str; 7] = [
             "mma.",
@@ -386,6 +390,17 @@ impl<'a> Plan<'a> {
         // One product that must gather it, and the register is gathered by all of them.
         plan.row.retain(|a| !gathered.contains(a));
         plan.plain.extend(gathered);
+        if !plan.row.is_empty() {
+            plan.cached_row = super::row_cache::select(
+                text,
+                items,
+                &plan.row,
+                &changes,
+                &declarations,
+                &plan.constants16,
+                reg_limit,
+            );
+        }
 
         // Chain detection: find runs of f32 mma.m16n8k8 products on the same accumulator in
         // straight-line code, whose A and B operands come from plain ldmatrix (in-halves form).
