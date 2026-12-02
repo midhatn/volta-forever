@@ -2506,16 +2506,32 @@ mod tests {
 
     #[test]
     fn identify_guards_driver_lookup_when_uninitialized() {
+        static LIB_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static NAME_CALLS: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn uninit_ctx(_: *mut *mut c_void) -> CUresult {
             3 // CUDA_ERROR_NOT_INITIALIZED
         }
-        unsafe extern "C" fn must_not_call_lib(_: *mut *mut c_void, _: *mut c_void) -> CUresult {
-            panic!("cuKernelGetLibrary must not be called before driver initialization");
+        unsafe extern "C" fn record_lib(_: *mut *mut c_void, _: *mut c_void) -> CUresult {
+            LIB_CALLS.fetch_add(1, Relaxed);
+            3
         }
-        unsafe extern "C" fn must_not_call_name(_: *mut *const c_char, _: *mut c_void) -> CUresult {
-            panic!("cuKernelGetName must not be called before driver initialization");
+        unsafe extern "C" fn record_name(_: *mut *const c_char, _: *mut c_void) -> CUresult {
+            NAME_CALLS.fetch_add(1, Relaxed);
+            3
         }
-        let id = unsafe { identify_from_driver(1, uninit_ctx, must_not_call_lib, must_not_call_name) };
+        LIB_CALLS.store(0, Relaxed);
+        NAME_CALLS.store(0, Relaxed);
+        let id = unsafe { identify_from_driver(1, uninit_ctx, record_lib, record_name) };
+        assert_eq!(
+            LIB_CALLS.load(Relaxed),
+            0,
+            "cuKernelGetLibrary must not be called before driver initialization"
+        );
+        assert_eq!(
+            NAME_CALLS.load(Relaxed),
+            0,
+            "cuKernelGetName must not be called before driver initialization"
+        );
         assert_eq!(id.handle, 1);
         assert!(id.owner.is_none());
         assert!(id.name.is_none());
