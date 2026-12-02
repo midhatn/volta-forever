@@ -38,9 +38,10 @@ read as its kind allows:
 A direct call returns where its callee is told. A LEPC immediately before it is that place only
 where the validator's own walk of the original shows the pair (`lepc_pairs`): then the two stay
 adjacent in the result, the LEPC as it was. A LEPC beside a direct call that is not such a pair is
-a problem (but before a call through a register, which computes its return address from it), and
-so is a direct call that is not one whose next instruction moved while no MOV of its return
-address says where it is now.
+a problem (but before a call through a register, which computes its return address from it); for any
+other direct call (`call_rel_mov_checks`), either one straight-line MOV gives its return address
+or every path from every entry gives the callee's return register with no later data read or
+untracked escape, and every other shifted-constant MOV must stay unchanged.
 
 A uniform predicate may have several ordinary ones stand for it, one for each of its lives; the
 translator says which (MAP.lives, next to MAP: function, uniform predicate, ordinary predicate,
@@ -3638,6 +3639,690 @@ def compute_r1_depth(mc, original_code, texts75, tables):
     return {i: depth[i] for i in range(n) if depth[i] is not None}, True
 
 
+RET_REL_TEXT = re.compile(r'RET\.REL(?:\.[A-Z]+)* (?:!?P[0-6T], )?R(\d+) 0x0$')
+
+
+def call_rel_mov_checks(mc, ta, original_code, tables_fn, pairs_of, entered_offs):
+    """Independently check all non-LEPC-pair CALL.REL instructions and return-address MOVs on
+    original sm_75 `original_code` using `ta` (nvdisasm text), `tables_fn`, `pairs_of`, and
+    nonzero global entry offsets `entered_offs` (without importing translate.py).
+
+    Returns `(expected_fixes, call_problems)` where:
+    - `expected_fixes`: `{mov_old_off: (call_old_off, back_off, ret_reg, check_cfg)}`
+    - `call_problems`: `[(at_old_off, reason)]`."""
+    n = len(original_code) // 16
+    decoded = [mc.decode(75, int.from_bytes(original_code[16 * i:16 * i + 16], 'little')) for i in range(n)]
+    bodies = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in ta]
+    if not any(d is not None and d.c.name.startswith('call_rel') and pairs_of.get(i, '') is not None
+               for i, d in enumerate(decoded)):
+        return {}, []
+
+    def unguarded(d):
+        ops = d.ops
+        return (ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0)
+                and ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0))
+
+    def unconditional(d):
+        ops = d.ops
+        return unguarded(d) and ops.get('Pp', 7) == 7 and not ops.get('Pp@not', 0)
+
+    def imm_mov_any(d):
+        if d.c.name == 'mov__RuIR_RI' or (
+            d.mnemonic == 'MOV' and 'Sb' in d.ops and 'Rb' not in d.ops and 'Sb_bank' not in d.ops
+        ):
+            return d.ops['Sb']
+        return None
+
+    def full_mask_imm(d):
+        if (d.c.name == 'mov__RuIR_RI' or (
+            d.mnemonic == 'MOV' and 'Sb' in d.ops and 'Rb' not in d.ops and 'Sb_bank' not in d.ops
+        )) and d.ops.get('PixMaskU04', 15) == 15:
+            return d.ops['Sb']
+        return None
+
+    def copy_src(d):
+        if not unguarded(d):
+            return None
+        ops = d.ops
+        r_writes = [r for l, r in d.writes if l == 'R' and r < 255]
+        if len(r_writes) != 1:
+            return None
+        if d.c.name in ('mov__RR', 'mov__RRR_RR') and ops.get('PixMaskU04', 15) == 15:
+            rb = ops.get('Rb', 255)
+            if rb != 255 and ops['Rd'] == r_writes[0]:
+                return ops['Rd'], rb
+        elif (d.c.name == 'imad__RRR_RRR' and ops.get('Ra', 255) == 255 and ops.get('Rb', 255) == 255
+              and not ops.get('Rc@negate', 0) and not ops.get('X', 0)):
+            rc = ops.get('Rc', 255)
+            if rc != 255 and ops['Rd'] == r_writes[0]:
+                return ops['Rd'], rc
+        return None
+
+    def target_of(i):
+        if not bodies[i].startswith(JUMPS):
+            return None
+        hm = HEX.search(bodies[i])
+        if hm is None:
+            return None
+        v = int(hm.group(0), 16)
+        return v // 16 if v % 16 == 0 and 0 <= v // 16 < n else None
+
+    LEAVES = ('BREAK', 'BRK', 'CONT', 'PEXIT', 'PRET', 'PLONGJMP', 'LONGJMP')
+    base_succ = [[] for _ in range(n)]
+    leaves, meets, bssy_at = [], set(), {}
+    has_bmov_restore = False
+    targets = {off for off_list in tables_fn.values() for off in off_list} | {e for e in entered_offs}
+    call_targets = set()
+
+    for i, d in enumerate(decoded):
+        if d is None:
+            base_succ[i] = [i + 1] if i + 1 < n else []
+            continue
+        m = d.mnemonic
+        ug = unguarded(d)
+        if m == 'BMOV' and not d.ops.get('clear', 0) and any(l == 'B' for l, _ in d.writes):
+            has_bmov_restore = True
+        after = [i + 1] if i + 1 < n else []
+        if m in ('EXIT', 'RET'):
+            base_succ[i] = [] if unconditional(d) else after
+        elif d.c.name == 'brx_' and 16 * i in tables_fn:
+            tgts = [t // 16 for t in tables_fn[16 * i] if t % 16 == 0 and 0 <= t // 16 < n]
+            base_succ[i] = ([] if ug else after) + tgts
+        elif m == 'BRA':
+            ops = d.ops
+            always = ug and ops.get('Pp', 7) == 7 and not ops.get('Pp@not', 0) and not ops.get('cond', 0)
+            ti = target_of(i)
+            if ti is not None:
+                targets.add(16 * ti)
+            base_succ[i] = ([ti] if ti is not None else []) if always else (after + ([ti] if ti is not None else []))
+        elif m in ('BSSY', 'PBK', 'SSY', 'PCNT'):
+            base_succ[i] = after
+            ti = target_of(i)
+            if ti is not None:
+                targets.add(16 * ti)
+                meets.add(ti)
+                b = d.ops.get('barReg') if m == 'BSSY' else None
+                bssy_at[i] = (b, ti, ug)
+        elif m in LEAVES:
+            ti = target_of(i)
+            if ti is not None:
+                targets.add(16 * ti)
+            base_succ[i] = after + ([ti] if ti is not None else [])
+            leaves.append(i)
+        elif d.c.name.startswith(('call', 'jcal')):
+            ti = target_of(i) if d.c.name.startswith('call_rel') else None
+            if ti is not None:
+                targets.add(16 * ti)
+                call_targets.add(ti)
+            base_succ[i] = after
+        else:
+            ti = target_of(i) if m not in ('BRX', 'JMX', 'JMP') else None
+            if ti is not None:
+                targets.add(16 * ti)
+                base_succ[i] = after + [ti]
+            else:
+                base_succ[i] = after
+
+    succ = [list(s) for s in base_succ]
+    if leaves and meets:
+        in_act = [collections.defaultdict(set) for _ in range(n)]
+        q = collections.deque(sorted(bssy_at.keys()))
+        in_q = set(bssy_at.keys())
+        leave_reached = set()
+        while q:
+            i = q.popleft()
+            in_q.remove(i)
+            out = {b: set(ts) for b, ts in in_act[i].items()}
+            d = decoded[i]
+            if i in bssy_at:
+                b, t, ug = bssy_at[i]
+                if ug and b is not None:
+                    out[b] = {t}
+                else:
+                    out.setdefault(b, set()).add(t)
+            if d is not None and d.mnemonic in LEAVES:
+                leave_reached.add(i)
+            nxts = list(base_succ[i])
+            if d is not None and d.mnemonic in LEAVES:
+                b = d.ops.get('barReg') if d.mnemonic == 'BREAK' else None
+                tgts = sorted(in_act[i].get(b, ())) if b is not None else sorted(meets)
+                if b is not None and not tgts and has_bmov_restore:
+                    tgts = sorted(meets)
+                nxts.extend(t for t in tgts if t not in nxts)
+            for nxt in nxts:
+                changed = False
+                for b, ts in out.items():
+                    if not ts.issubset(in_act[nxt][b]):
+                        in_act[nxt][b] |= ts
+                        changed = True
+                if changed and nxt not in in_q:
+                    q.append(nxt)
+                    in_q.add(nxt)
+        for i in leaves:
+            if i not in leave_reached:
+                continue
+            d = decoded[i]
+            b = d.ops.get('barReg') if d is not None and d.mnemonic == 'BREAK' else None
+            tgts = sorted(in_act[i].get(b, ())) if b is not None else sorted(meets)
+            if b is not None and not tgts and has_bmov_restore:
+                tgts = sorted(meets)
+            for t in tgts:
+                if t not in succ[i]:
+                    succ[i].append(t)
+
+    preds = [[] for _ in range(n)]
+    for i in range(n):
+        for j in succ[i]:
+            preds[j].append(i)
+
+    entry_roots = set()
+    if n > 0:
+        entry_roots.add(0)
+    for e in entered_offs:
+        if e % 16 == 0 and 0 <= e // 16 < n:
+            entry_roots.add(e // 16)
+    roots = entry_roots | call_targets
+
+    movs_any = collections.defaultdict(list)
+    for j, d in enumerate(decoded):
+        if d is not None:
+            v = imm_mov_any(d)
+            if v is not None:
+                movs_any[v].append(j)
+
+    pair_cache = {}
+    def analyze_lepc_pair_callee(entry_idx):
+        if entry_idx in pair_cache:
+            return pair_cache[entry_idx]
+        body, w, rets = set(), [entry_idx], []
+        while w:
+            x = w.pop()
+            if x in body:
+                continue
+            body.add(x)
+            dx = decoded[x]
+            if dx is None:
+                pair_cache[entry_idx] = None
+                return None
+            if dx.mnemonic == 'RET':
+                if dx.c.name not in ('ret__ABS', 'ret__ABS_UR'):
+                    pair_cache[entry_idx] = None
+                    return None
+                rets.append(x)
+            elif dx.c.name.startswith(('call', 'jcal')) or dx.c.name == 'exit_' or (
+                    dx.mnemonic in ('BRX', 'JMX', 'JMP') and dx.c.name != 'brx_'):
+                pair_cache[entry_idx] = None
+                return None
+            for nxt in succ[x]:
+                if nxt not in body:
+                    w.append(nxt)
+        if not rets:
+            pair_cache[entry_idx] = None
+            return None
+        may_write = set()
+        in_must = {entry_idx: set()}
+        q = collections.deque([entry_idx])
+        in_q = {entry_idx}
+        while q:
+            x = q.popleft()
+            in_q.remove(x)
+            dx = decoded[x]
+            ug = unguarded(dx)
+            mw = set(in_must[x])
+            for l, r in dx.writes:
+                if l == 'R' and r < 255:
+                    may_write.add(r)
+                    if ug:
+                        mw.add(r)
+            for nxt in succ[x]:
+                if nxt not in body:
+                    continue
+                if nxt not in in_must:
+                    in_must[nxt] = set(mw)
+                    q.append(nxt)
+                    in_q.add(nxt)
+                else:
+                    new_m = in_must[nxt] & mw
+                    if new_m != in_must[nxt]:
+                        in_must[nxt] = new_m
+                        if nxt not in in_q:
+                            q.append(nxt)
+                            in_q.add(nxt)
+        if any(rx not in in_must for rx in rets):
+            pair_cache[entry_idx] = None
+            return None
+        must_write = set(range(255))
+        for rx in rets:
+            must_write &= in_must[rx]
+        order = sorted(body, reverse=True)
+        live_in = {x: set() for x in body}
+        changed = True
+        while changed:
+            changed = False
+            for x in order:
+                dx = decoded[x]
+                out = set()
+                for nxt in succ[x]:
+                    if nxt in body:
+                        out |= live_in[nxt]
+                kills = {r for l, r in dx.writes if l == 'R' and r < 255} if unguarded(dx) else set()
+                reads_x = {r for l, r, _ in dx.reads if l == 'R' and r < 255}
+                now = (out - kills) | reads_x
+                if now != live_in[x]:
+                    live_in[x] = now
+                    changed = True
+        res = (None, frozenset(may_write), frozenset(must_write), frozenset(live_in[entry_idx]), frozenset())
+        pair_cache[entry_idx] = res
+        return res
+
+    callee_cache = {}
+    def analyze_callee(entry_idx, stack):
+        if entry_idx in callee_cache:
+            return callee_cache[entry_idx]
+        if entry_idx in stack:
+            return None
+        stack = stack | {entry_idx}
+        body, w, nested_calls, rets = set(), [entry_idx], [], []
+        while w:
+            x = w.pop()
+            if x in body:
+                continue
+            body.add(x)
+            dx = decoded[x]
+            if dx is None:
+                callee_cache[entry_idx] = None
+                return None
+            if dx.mnemonic == 'RET':
+                rets.append(x)
+            elif dx.c.name.startswith('call_rel'):
+                ti = target_of(x)
+                if ti is None:
+                    callee_cache[entry_idx] = None
+                    return None
+                nested_calls.append((x, ti, pairs_of.get(x, '') is None))
+            elif dx.c.name.startswith(('call', 'jcal')) or (
+                    dx.mnemonic in ('BRX', 'JMX', 'JMP') and dx.c.name != 'brx_'):
+                callee_cache[entry_idx] = None
+                return None
+            for nxt in succ[x]:
+                if nxt not in body:
+                    w.append(nxt)
+        if not rets:
+            callee_cache[entry_idx] = None
+            return None
+        for rx in rets:
+            rm = RET_REL_TEXT.match(bodies[rx])
+            if decoded[rx].c.name != 'ret__REL' or rm is None or int(rm.group(1)) != decoded[rx].ops.get('Ra'):
+                callee_cache[entry_idx] = None
+                return None
+        nested_info = {}
+        for cx, ct, is_pair in nested_calls:
+            res = analyze_lepc_pair_callee(ct) if is_pair else analyze_callee(ct, stack)
+            if res is None:
+                if is_pair or ct not in stack:
+                    callee_cache[entry_idx] = None
+                return None
+            nested_info[cx] = res
+
+        CLOB = -2
+        in_st = {entry_idx: list(range(255))}
+        in_must = {entry_idx: set()}
+        q = collections.deque([entry_idx])
+        in_q = {entry_idx}
+        may_write = set()
+        while q:
+            x = q.popleft()
+            in_q.remove(x)
+            st = list(in_st[x])
+            mw = set(in_must[x])
+            dx = decoded[x]
+            ug = unguarded(dx)
+            cp = copy_src(dx)
+            if cp is not None:
+                rd, rs = cp
+                if rd < 255:
+                    may_write.add(rd)
+                    old_v = st[rs] if rs < 255 else CLOB
+                    st[rd] = old_v
+                    if old_v != rd:
+                        mw.add(rd)
+            elif dx.c.name.startswith('call_rel'):
+                _, n_may, n_must, _, _ = nested_info[x]
+                may_write |= n_may
+                for r in n_may:
+                    if r < 255:
+                        st[r] = CLOB
+                if ug:
+                    mw |= n_must
+            else:
+                for l, r in dx.writes:
+                    if l == 'R' and r < 255:
+                        may_write.add(r)
+                        st[r] = CLOB
+                        if ug:
+                            mw.add(r)
+            for nxt in succ[x]:
+                if nxt not in body:
+                    continue
+                if nxt not in in_st:
+                    in_st[nxt], in_must[nxt] = st, mw
+                    q.append(nxt)
+                    in_q.add(nxt)
+                else:
+                    cur, changed = in_st[nxt], False
+                    for r in range(255):
+                        if cur[r] != st[r] and cur[r] != CLOB:
+                            cur[r] = CLOB
+                            changed = True
+                    new_m = in_must[nxt] & mw
+                    if new_m != in_must[nxt]:
+                        in_must[nxt] = new_m
+                        changed = True
+                    if changed and nxt not in in_q:
+                        q.append(nxt)
+                        in_q.add(nxt)
+        ret_inputs = set()
+        must_write = set(range(255))
+        for rx in rets:
+            if rx not in in_st:
+                callee_cache[entry_idx] = None
+                return None
+            ra = decoded[rx].ops['Ra']
+            v = in_st[rx][ra] if ra < 255 else CLOB
+            if v < 0:
+                callee_cache[entry_idx] = None
+                return None
+            ret_inputs.add(v)
+            must_write &= in_must[rx]
+        if len(ret_inputs) != 1:
+            callee_cache[entry_idx] = None
+            return None
+        ret_reg = next(iter(ret_inputs))
+
+        # Backward liveness: upward-exposed input reads
+        order = sorted(body, reverse=True)
+        live_in = {x: set() for x in body}
+        changed = True
+        while changed:
+            changed = False
+            for x in order:
+                dx = decoded[x]
+                out = set()
+                for nxt in succ[x]:
+                    if nxt in body:
+                        out |= live_in[nxt]
+                if dx.c.name.startswith('call_rel'):
+                    sub = nested_info[x]
+                    reads_x = set(sub[3])
+                    kills_x = set(sub[2]) if unguarded(dx) else set()
+                else:
+                    reads_x = {r for l, r, _ in dx.reads if l == 'R' and r < 255}
+                    kills_x = {r for l, r in dx.writes if l == 'R' and r < 255} if unguarded(dx) else set()
+                now = (out - kills_x) | reads_x
+                if now != live_in[x]:
+                    live_in[x] = now
+                    changed = True
+        may_read_inputs = frozenset(live_in[entry_idx])
+
+        # Pass 2: forward union-join may-taint for `ret_reg`
+        taint_in = {x: set() for x in body}
+        taint_in[entry_idx] = {ret_reg}
+        q = collections.deque([entry_idx])
+        in_q = {entry_idx}
+        while q:
+            x = q.popleft()
+            in_q.remove(x)
+            t = taint_in[x]
+            if not t:
+                continue
+            dx = decoded[x]
+            cp = copy_src(dx)
+            if cp is not None:
+                rd, rs = cp
+                if rd < 255:
+                    t_out = set(t)
+                    if rs < 255 and rs in t:
+                        t_out.add(rd)
+                    else:
+                        t_out.discard(rd)
+                else:
+                    t_out = t
+            elif dx.mnemonic == 'RET':
+                t_out = t
+            elif dx.c.name.startswith('call_rel'):
+                sub = nested_info[x]
+                if t & sub[3]:
+                    callee_cache[entry_idx] = None
+                    return None
+                t_out = (t - sub[2]) if unguarded(dx) else t
+            else:
+                if any(l == 'R' and r < 255 and r in t for l, r, _ in dx.reads):
+                    callee_cache[entry_idx] = None
+                    return None
+                if unguarded(dx):
+                    t_out = t - {r for l, r in dx.writes if l == 'R' and r < 255}
+                else:
+                    t_out = t
+            if not t_out:
+                continue
+            for nxt in succ[x]:
+                if nxt in body and not t_out.issubset(taint_in[nxt]):
+                    taint_in[nxt] |= t_out
+                    if nxt not in in_q:
+                        in_q.add(nxt)
+                        q.append(nxt)
+        escaped_regs = frozenset().union(*(taint_in[rx] for rx in rets))
+        res = (ret_reg, frozenset(may_write), frozenset(must_write), may_read_inputs, escaped_regs)
+        callee_cache[entry_idx] = res
+        return res
+
+    expected_fixes, call_problems = {}, []
+    def record_fix(mov_idx, call_idx, back, reg, check_cfg):
+        mov_off = 16 * mov_idx
+        prev = expected_fixes.get(mov_off)
+        if prev is not None and (prev[1] != back or prev[2] != reg):
+            call_problems.append((mov_off, 'MOV feeds multiple CALL.REL instructions incompatibly'))
+        else:
+            expected_fixes[mov_off] = (16 * call_idx, back, reg, (prev[3] if prev is not None else False) or check_cfg)
+
+    for k, d in enumerate(decoded):
+        if d is None or not d.c.name.startswith('call_rel') or pairs_of.get(k, '') is None:
+            continue
+        back = 16 * k + 16
+        found = movs_any.get(back, [])
+        if len(found) == 1 and found[0] < k:
+            j = found[0]
+            rd = decoded[j].ops.get('Rd', 255)
+            if rd < 255 and not any(
+                (decoded[b] is not None and (
+                    any(l == 'R' and r == rd for l, r in decoded[b].writes)
+                    or decoded[b].kind == 'BRU'
+                ))
+                or (16 * b) in targets
+                for b in range(j + 1, k)
+            ):
+                record_fix(j, k, back, rd, False)
+                continue
+
+        ti = target_of(k)
+        callee = analyze_callee(ti, set()) if ti is not None else None
+        if callee is None:
+            call_problems.append((16 * k, 'callee of CALL.REL does not take its return address cleanly in one register'))
+            continue
+        ret_reg, _, must_write, may_read_inputs, escaped_regs = callee
+
+        # Independent forward reaching definitions for `ret_reg` from all entry/subroutine roots.
+        reach_in = [set() for _ in range(n)]
+        rq = collections.deque(sorted(roots))
+        in_rq = set(roots)
+        for r_idx in roots:
+            reach_in[r_idx].add('ENTRY')
+        while rq:
+            x = rq.popleft()
+            in_rq.remove(x)
+            s_in = reach_in[x]
+            dx = decoded[x]
+            if dx is None:
+                s_out = s_in | {'CLOB'}
+            elif dx.c.name.startswith('call_rel'):
+                pt = target_of(x)
+                if pt is None:
+                    s_out = {'CLOB'} if unguarded(dx) else (s_in | {'CLOB'})
+                else:
+                    pres = analyze_lepc_pair_callee(pt) if pairs_of.get(x, '') is None else analyze_callee(pt, set())
+                    if pres is None:
+                        s_out = {'CLOB'} if unguarded(dx) else (s_in | {'CLOB'})
+                    elif ret_reg in pres[1]:
+                        s_out = {'CLOB'} if (unguarded(dx) and ret_reg in pres[2]) else (s_in | {'CLOB'})
+                    else:
+                        s_out = s_in
+            elif dx.c.name.startswith(('call', 'jcal')):
+                s_out = s_in | {'CLOB'}
+            elif any(l == 'R' and r == ret_reg for l, r in dx.writes):
+                imm = full_mask_imm(dx)
+                r_writes = [r for l, r in dx.writes if l == 'R' and r < 255]
+                if unguarded(dx) and imm is not None and len(r_writes) == 1 and dx.ops.get('Rd') == ret_reg:
+                    s_out = {('mov', x, imm)}
+                elif unguarded(dx):
+                    s_out = {'CLOB'}
+                else:
+                    s_out = s_in | {'CLOB'}
+            else:
+                s_out = s_in
+            if not s_out:
+                continue
+            for nxt in succ[x]:
+                if not s_out.issubset(reach_in[nxt]):
+                    reach_in[nxt] |= s_out
+                    if nxt not in in_rq:
+                        in_rq.add(nxt)
+                        rq.append(nxt)
+
+        in_k = reach_in[k]
+        if not in_k or not all(isinstance(e, tuple) and e[0] == 'mov' and e[2] == back for e in in_k):
+            call_problems.append((16 * k, 'return address of CALL.REL is missing or clobbered on a path'))
+            continue
+        defs = sorted(e[1] for e in in_k)
+
+        taint_in = [set() for _ in range(n)]
+        fq = collections.deque()
+        in_fq = set()
+        def_set = set(defs)
+        for j in defs:
+            for s in succ[j]:
+                if ret_reg not in taint_in[s]:
+                    taint_in[s].add(ret_reg)
+                    if s not in in_fq:
+                        in_fq.add(s)
+                        fq.append(s)
+        bad_read = False
+        while fq and not bad_read:
+            x = fq.popleft()
+            in_fq.remove(x)
+            tset = taint_in[x]
+            if not tset:
+                continue
+            if x in def_set:
+                t_out = tset | {ret_reg}
+            elif x == k:
+                other = tset - {ret_reg}
+                if other & may_read_inputs:
+                    bad_read = True
+                    break
+                t_out = set(other - must_write) if unguarded(d) else set(other)
+                if ret_reg in tset:
+                    t_out |= escaped_regs
+                    if not unguarded(d):
+                        t_out.add(ret_reg)
+            else:
+                dx = decoded[x]
+                if dx is None:
+                    bad_read = True
+                    break
+                cp = copy_src(dx)
+                if cp is not None:
+                    rd, rs = cp
+                    if rd < 255:
+                        t_out = set(tset)
+                        if rs < 255 and rs in tset:
+                            t_out.add(rd)
+                        else:
+                            t_out.discard(rd)
+                    else:
+                        t_out = tset
+                elif dx.mnemonic == 'RET':
+                    if any(l == 'R' and r < 255 and r in tset for l, r, _ in dx.reads):
+                        bad_read = True
+                        break
+                    rev_vis = {x}
+                    rw = [x]
+                    hit_entry = False
+                    while rw:
+                        u = rw.pop()
+                        if u in entry_roots:
+                            hit_entry = True
+                            break
+                        for p in preds[u]:
+                            if p not in rev_vis:
+                                rev_vis.add(p)
+                                rw.append(p)
+                    if hit_entry:
+                        bad_read = True
+                        break
+                    any_caller = False
+                    for c_idx, dc in enumerate(decoded):
+                        if dc is not None and dc.c.name.startswith('call_rel'):
+                            ct = target_of(c_idx)
+                            if ct is not None and ct in rev_vis:
+                                any_caller = True
+                                for s in succ[c_idx]:
+                                    if not tset.issubset(taint_in[s]):
+                                        taint_in[s] |= tset
+                                        if s not in in_fq:
+                                            in_fq.add(s)
+                                            fq.append(s)
+                    if not any_caller:
+                        bad_read = True
+                        break
+                    t_out = tset
+                elif dx.c.name.startswith('call_rel'):
+                    pt = target_of(x)
+                    if pt is None:
+                        bad_read = True
+                        break
+                    pres = analyze_lepc_pair_callee(pt) if pairs_of.get(x, '') is None else analyze_callee(pt, set())
+                    if pres is None or (tset & pres[3]):
+                        bad_read = True
+                        break
+                    t_out = (tset - pres[2]) if unguarded(dx) else tset
+                elif dx.c.name.startswith(('call', 'jcal')) or (
+                        dx.mnemonic == 'BRX' and 16 * x not in tables_fn) or dx.mnemonic in ('JMX', 'JMP'):
+                    bad_read = True
+                    break
+                else:
+                    if any(l == 'R' and r < 255 and r in tset for l, r, _ in dx.reads):
+                        bad_read = True
+                        break
+                    if unguarded(dx):
+                        t_out = tset - {r for l, r in dx.writes if l == 'R' and r < 255}
+                    else:
+                        t_out = tset
+            if not t_out:
+                continue
+            for s in succ[x]:
+                if not t_out.issubset(taint_in[s]):
+                    taint_in[s] |= t_out
+                    if s not in in_fq:
+                        in_fq.add(s)
+                        fq.append(s)
+        if bad_read:
+            call_problems.append((16 * k, 'return address register of CALL.REL is read as data'))
+            continue
+        for j in defs:
+            record_fix(j, k, back, ret_reg, True)
+    return expected_fixes, call_problems
+
+
 def is_room(what):
     """Whether `what` is a room instruction (room: Rn away or room: Rn back)."""
     return what.startswith('room: ')
@@ -4054,23 +4739,36 @@ def main():
             elif not any(bodies75[j].startswith('CALL.ABS') for j in range(k, min(k + 15, len(ta)))):
                 problems.append('%s+0x%x: the LEPC before the call at 0x%x is not its return address (%s), and the function is translated' % (
                     name[:40], old, 16 * k, why))
-        numbers_of = collections.defaultdict(list)       # {number: [where a MOV of it is]}
-        for j, body in enumerate(bodies75):
-            m = re.match(r'(?:MOV|IMAD\.MOV\.U32) R\d+, (?:RZ, RZ, )?(0x[0-9a-f]+)$', body)
-            if m:
-                numbers_of[int(m.group(1), 16)].append(j)
-        for k, body in enumerate(bodies75):
-            back = 16 * k + 16
-            if not body.startswith('CALL.REL') or pairs_of.get(k, '') is None or new_of.get(back) == back:
+        expected_fixes, call_problems = call_rel_mov_checks(
+            mc, ta, a.data, tables.get(name, {}), pairs_of,
+            entered_at.get(original.sections.index(a), ()))
+        for at_off, why in call_problems:
+            problems.append('%s+0x%x: %s' % (name[:40], at_off, why))
+        for mov_old, (call_old, back, ret_reg, check_cfg) in sorted(expected_fixes.items()):
+            moved_back = new_of.get(back)
+            if moved_back is None:
                 continue
-            movs = numbers_of.get(back, [])
-            said = [j for j in movs if re.search(r', 0x%x$' % new_of[back], bodies70[new_of[16 * j] // 16])]
-            if not movs:
-                problems.append('%s+0x%x: the call is not a pair, no MOV gives its return address 0x%x, and the instruction after it is at 0x%x in the result' % (
-                    name[:40], 16 * k, back, new_of[back]))
-            elif not said:
-                problems.append('%s+0x%x: the return address of the call is left at 0x%x by the MOV at 0x%x, and the instruction after the call is at 0x%x in the result' % (
-                    name[:40], 16 * k, back, 16 * movs[0], new_of[back]))
+            mov_new = new_of.get(mov_old)
+            if mov_new is None or mov_new % 16 != 0 or mov_new + 16 > len(b.data):
+                problems.append('%s+0x%x: return-address MOV for CALL.REL at 0x%x is missing in the result' % (
+                    name[:40], mov_old, call_old))
+                continue
+            w70 = int.from_bytes(b.data[mov_new:mov_new + 16], 'little')
+            d70 = mc.decode(70, w70)
+            imm70 = None
+            if d70 is not None and (d70.c.name == 'mov__RuIR_RI' or (
+                    d70.mnemonic == 'MOV' and 'Sb' in d70.ops and 'Rb' not in d70.ops and 'Sb_bank' not in d70.ops)):
+                imm70 = d70.ops['Sb']
+            if imm70 != moved_back or d70.ops.get('Rd') != ret_reg:
+                problems.append('%s+0x%x: the return address of the call at 0x%x is left at 0x%s by the MOV at 0x%x, and the instruction after the call is at 0x%x in the result' % (
+                    name[:40], call_old, call_old, ('%x' % imm70) if imm70 is not None else '?', mov_old, moved_back))
+            elif check_cfg and not (
+                d70.ops.get('Pg', 7) == 7 and not d70.ops.get('Pg@not', 0)
+                and d70.ops.get('UPg', 7) == 7 and not d70.ops.get('UPg@not', 0)
+                and d70.ops.get('PixMaskU04', 15) == 15
+            ):
+                problems.append('%s+0x%x: return-address MOV at 0x%x is predicated or masked in the result' % (
+                    name[:40], call_old, mov_old))
         place, highest, pool = {}, 0, set()
         borrowed_regs = set()           # registers <= highest that the translation uses (homes and pool)
         # The ordinary predicate an instruction has for a uniform one: {(uniform predicate, old
@@ -4773,7 +5471,10 @@ def main():
                     m, n = HEX.search(source), HEX.search(got[0])
                     if not (m and n and source[:m.start()] == got[0][:n.start()] and 'MOV R' in source):
                         say(new, old, 'same', 'reads otherwise')
-                    elif new_of.get(int(m.group(0), 16)) != int(n.group(0), 16):
+                    elif old in expected_fixes:
+                        if new_of.get(expected_fixes[old][1]) != int(n.group(0), 16):
+                            say(new, old, 'same', 'reads otherwise')
+                    else:
                         # Or one of the two numbers whose difference, added to where a LEPC is,
                         # is a return address: looked at with the other one, below.
                         numbers[old] = (new, int(m.group(0), 16), int(n.group(0), 16))

@@ -89,6 +89,7 @@ pub(super) fn translate_with_threads(
     let mut by_symbol: FastMap<usize, usize> = FastMap::default();
     let mut entry_secs: FastSet<usize> = FastSet::default();
     let mut entered_inside: Vec<bool> = vec![false; n_texts];
+    let mut entered_at: Vec<Vec<u64>> = vec![Vec::new(); n_texts];
 
     for (sym_idx, sym) in symbols.iter().enumerate() {
         let shndx = sym.shndx as usize;
@@ -101,6 +102,7 @@ pub(super) fn translate_with_threads(
                 }
                 if sym.info >> 4 == 1 && sym.value != 0 {
                     entered_inside[slot] = true;
+                    entered_at[slot].push(sym.value);
                 }
             }
         }
@@ -266,6 +268,7 @@ pub(super) fn translate_with_threads(
                     fd
                 };
                 fd.entered_inside = entered_inside[slot];
+                fd.entered_at = entered_at[slot].clone();
                 Ok(fd)
             })();
             Ok(res)

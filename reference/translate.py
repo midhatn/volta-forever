@@ -580,6 +580,7 @@ class Function:
         self.q = None                               # the plan of pairs on whole rows (`plan_pairs`)
         self.borrow = None                          # the registers of its own that the translation may take (`Borrowed`)
         self.entered_inside = False                 # set by `translate`: a symbol of another function points into it
+        self.entered_at = []                        # nonzero global entry offsets into this function
         self.uniform = sorted(uniform - {63})
         self.uniform_predicates = sorted({r for d in self.src for l, r, *_ in d.reads + [w + (None,) for w in d.writes] if l == 'Q'})
         self.predicates = {r for d in self.src for l, r, *_ in d.reads + [w + (None,) for w in d.writes] if l == 'P'}
@@ -2414,8 +2415,9 @@ class Function:
 
     def return_addresses(self):
         """A callee is told where to return by a number: the offset of the instruction after the call,
-        put in a register by a MOV before the call. When the code moves, so must that number. The MOV
-        is found by what it does, and a function in which it is not found exactly is refused."""
+        put in a register by a MOV before the call. When the code moves, so must that number.
+        Ordinary relative calls try the straight-line single-MOV rule first and otherwise resolve
+        every incoming path across the CFG against the callee's RET.REL register(s)."""
         self.lepc_pairs = []
         mc, items = self.mc, self.items
         def immediate(item):
@@ -2423,25 +2425,181 @@ class Function:
             if d.c.name == 'mov__RuIR_RI' or (d.mnemonic == 'MOV' and 'Sb' in d.ops and 'Rb' not in d.ops and 'Sb_bank' not in d.ops):
                 return d.ops['Sb']
             return None
+        def full_mask_imm(item):
+            d = item.d
+            if (d.c.name == 'mov__RuIR_RI' or (
+                d.mnemonic == 'MOV' and 'Sb' in d.ops and 'Rb' not in d.ops and 'Sb_bank' not in d.ops
+            )) and d.ops.get('PixMaskU04', 15) == 15:
+                return d.ops['Sb']
+            return None
+        def unguarded(d):
+            ops = d.ops
+            return (ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0)
+                    and ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0))
+        def copy_src(d):
+            if not unguarded(d):
+                return None
+            n = d.c.name
+            ops = d.ops
+            r_writes = [r for l, r in d.writes if l == 'R' and r < 255]
+            if len(r_writes) != 1:
+                return None
+            if n == 'mov__RRR_RR' and ops.get('PixMaskU04', 15) == 15:
+                rb = ops.get('Rb', 255)
+                if rb != 255 and ops['Rd'] == r_writes[0]:
+                    return ops['Rd'], rb
+            elif n == 'imad__RRR_RRR' and ops.get('Ra', 255) == 255 and ops.get('Rb', 255) == 255 and not ops.get('Rc@negate', 0) and not ops.get('X', 0):
+                rc = ops.get('Rc', 255)
+                if rc != 255 and ops['Rd'] == r_writes[0]:
+                    return ops['Rd'], rc
+            return None
+        def compute_room_regs():
+            room_regs = [set() for _ in items]
+            i = 0
+            n = len(items)
+            while i < n:
+                orig = items[i].origin
+                end = i + 1
+                while end < n and items[end].origin == orig:
+                    end += 1
+                away_idx, back_idx = {}, {}
+                for x in range(i, end):
+                    w = items[x].what
+                    if w.startswith('room: R') and w.endswith(' away'):
+                        away_idx.setdefault(int(w[7:-5]), x)
+                    elif w.startswith('room: R') and w.endswith(' back'):
+                        back_idx[int(w[7:-5])] = x
+                for r, ia in away_idx.items():
+                    ib = back_idx.get(r)
+                    if ib is not None and ia < ib:
+                        for x in range(ia, ib + 1):
+                            room_regs[x].add(r)
+                i = end
+            return room_regs
+        def build_cfg():
+            n = len(items)
+            first_at = {16 * it.origin: idx for idx, it in enumerate(items) if it.first}
+            LEAVES = ('BREAK', 'BRK', 'CONT', 'PEXIT', 'PRET', 'PLONGJMP', 'LONGJMP')
+            base_succ = [[] for _ in range(n)]
+            leaves, meets, bssy_at = [], set(), {}
+            has_bmov_restore = False
+            for i, it in enumerate(items):
+                d = it.d
+                m = d.mnemonic
+                ug = unguarded(d)
+                if m == 'BMOV' and not d.ops.get('clear', 0) and any(l == 'B' for l, _ in d.writes):
+                    has_bmov_restore = True
+                after = [i + 1] if i + 1 < n else []
+                if m in ('EXIT', 'RET'):
+                    base_succ[i] = [] if pairing.unconditional(d) else after
+                elif d.c.name == 'brx_' and 16 * it.origin in self.tables:
+                    tgts = [first_at[t] for t in self.tables[16 * it.origin] if t in first_at]
+                    base_succ[i] = ([] if ug else after) + tgts
+                elif m == 'BRA':
+                    always = ug and d.ops.get('Pp', 7) == 7 and not d.ops.get('Pp@not', 0) and not d.ops.get('cond', 0)
+                    ti = first_at.get(it.target) if it.target is not None else None
+                    base_succ[i] = ([ti] if ti is not None else []) if always else (after + ([ti] if ti is not None else []))
+                elif m in ('BSSY', 'PBK', 'SSY', 'PCNT'):
+                    base_succ[i] = after
+                    ti = first_at.get(it.target) if it.target is not None else None
+                    if ti is not None:
+                        meets.add(ti)
+                        b = d.ops.get('barReg') if m == 'BSSY' else None
+                        bssy_at[i] = (b, ti, ug)
+                elif m in LEAVES:
+                    base_succ[i] = after
+                    leaves.append(i)
+                elif d.c.name.startswith(('call', 'jcal')):
+                    base_succ[i] = after
+                elif it.target is not None and m not in ('BRX', 'JMX', 'JMP'):
+                    ti = first_at.get(it.target)
+                    base_succ[i] = after + ([ti] if ti is not None else [])
+                else:
+                    base_succ[i] = after
+            succ = [list(s) for s in base_succ]
+            if leaves and meets:
+                in_act = [collections.defaultdict(set) for _ in range(n)]
+                q = collections.deque(sorted(bssy_at))
+                in_q = set(bssy_at)
+                leave_reached = set()
+                while q:
+                    i = q.popleft()
+                    in_q.remove(i)
+                    out = {b: set(ts) for b, ts in in_act[i].items()}
+                    d = items[i].d
+                    if i in bssy_at:
+                        b, t, ug = bssy_at[i]
+                        if ug and b is not None:
+                            out[b] = {t}
+                        else:
+                            out.setdefault(b, set()).add(t)
+                    if items[i].d.mnemonic in LEAVES:
+                        leave_reached.add(i)
+                    nxts = list(base_succ[i])
+                    if d.mnemonic in LEAVES:
+                        if d.mnemonic == 'BREAK' and 'barReg' in d.ops:
+                            b = d.ops['barReg']
+                            bar_ts = in_act[i].get(b)
+                            if bar_ts:
+                                nxts.extend(sorted(bar_ts))
+                            elif has_bmov_restore:
+                                nxts.extend(sorted(meets))
+                        else:
+                            nxts.extend(sorted(meets))
+                    for nxt in nxts:
+                        changed = False
+                        for b, ts in out.items():
+                            cur = in_act[nxt].get(b)
+                            if cur is None:
+                                in_act[nxt][b] = set(ts)
+                                changed = True
+                            elif not ts.issubset(cur):
+                                cur.update(ts)
+                                changed = True
+                        if changed and nxt not in in_q:
+                            in_q.add(nxt)
+                            q.append(nxt)
+                for i in leaves:
+                    if i not in leave_reached:
+                        continue
+                    d = items[i].d
+                    if d.mnemonic == 'BREAK' and 'barReg' in d.ops:
+                        b = d.ops['barReg']
+                        bar_ts = in_act[i].get(b)
+                        if bar_ts:
+                            ts = bar_ts
+                        elif has_bmov_restore:
+                            ts = meets
+                        else:
+                            ts = ()
+                    else:
+                        ts = meets
+                    for t in sorted(ts):
+                        if t not in succ[i]:
+                            succ[i].append(t)
+            preds = [[] for _ in range(n)]
+            for i, nxts in enumerate(succ):
+                for t in nxts:
+                    preds[t].append(i)
+            is_entry = [False] * n
+            if n > 0:
+                is_entry[0] = True
+            for off in self.entered_at:
+                if off in first_at:
+                    is_entry[first_at[off]] = True
+            return first_at, is_entry, succ, preds, compute_room_regs()
+
         movs = collections.defaultdict(list)
         for k, item in enumerate(items):
             v = immediate(item)
             if v is not None:
                 movs[v].append(k)
-        first_of = {}
-        for k, item in enumerate(items):
-            if item.first:
-                first_of[16 * item.origin] = k
-        # A LEPC immediately before a direct call is that call's return address: both instructions
-        # move with the code, so the address the LEPC reads stays the instruction after the call.
         lepc_links = set()
         for k in range(1, len(items)):
             if not items[k].d.c.name.startswith('call_rel') or 16 * items[k].origin in self.targets:
                 continue
             if items[k - 1].d.mnemonic == 'LEPC':
                 lepc_links.add(k - 1)
-        # The callee decides; the flow of the source is built only when there is a pair to
-        # judge. Only an accepted pair exempts its LEPC from "without a call after it".
         flow = pairing.Flow(self) if lepc_links else None
         accepted_lepc, accepted_call = set(), set()
         if flow is not None and flow.known:
@@ -2451,11 +2609,315 @@ class Function:
                         flow, item.target // 16, items[k].d.ops['Rd']):
                     accepted_lepc.add(k)
                     accepted_call.add(k + 1)
+
+        cfg_state = None
+        callee_cache = {}
+        pair_cache = {}
+        ALL_255 = frozenset(range(255))
+
+        def get_cfg():
+            nonlocal cfg_state
+            if cfg_state is None:
+                cfg_state = build_cfg()
+            return cfg_state
+
+        def analyze_lepc_pair_callee(entry_idx):
+            if entry_idx in pair_cache:
+                return pair_cache[entry_idx]
+            _, _, succ, _, room_regs = get_cfg()
+            body, rets, work = set(), set(), [entry_idx]
+            while work:
+                x = work.pop()
+                if x in body:
+                    continue
+                body.add(x)
+                dx = items[x].d
+                if dx.mnemonic == 'RET':
+                    if dx.c.name not in ('ret__ABS', 'ret__ABS_UR'):
+                        pair_cache[entry_idx] = None
+                        return None
+                    rets.add(x)
+                elif dx.c.name.startswith(('call', 'jcal')) or dx.c.name == 'exit_' or (dx.mnemonic in ('BRX', 'JMX', 'JMP') and dx.c.name != 'brx_'):
+                    pair_cache[entry_idx] = None
+                    return None
+                for nxt in succ[x]:
+                    if nxt not in body:
+                        work.append(nxt)
+            if not rets:
+                pair_cache[entry_idx] = None
+                return None
+            may_write = set()
+            in_must = {entry_idx: set()}
+            q = collections.deque([entry_idx])
+            in_q = {entry_idx}
+            while q:
+                x = q.popleft()
+                in_q.remove(x)
+                dx = items[x].d
+                rr = room_regs[x]
+                ug = unguarded(dx)
+                mw = set(in_must[x])
+                for l, r in dx.writes:
+                    if l == 'R' and r < 255 and r not in rr:
+                        may_write.add(r)
+                        if ug:
+                            mw.add(r)
+                for nxt in succ[x]:
+                    if nxt not in body:
+                        continue
+                    if nxt not in in_must:
+                        in_must[nxt] = set(mw)
+                        q.append(nxt)
+                        in_q.add(nxt)
+                    else:
+                        new_m = in_must[nxt] & mw
+                        if new_m != in_must[nxt]:
+                            in_must[nxt] = new_m
+                            if nxt not in in_q:
+                                in_q.add(nxt)
+                                q.append(nxt)
+            if any(rx not in in_must for rx in rets):
+                pair_cache[entry_idx] = None
+                return None
+            must_write = set(ALL_255)
+            for rx in rets:
+                must_write &= in_must[rx]
+            order = sorted(body, reverse=True)
+            live_in = {x: set() for x in body}
+            changed = True
+            while changed:
+                changed = False
+                for x in order:
+                    dx = items[x].d
+                    rr = room_regs[x]
+                    out = set()
+                    for nxt in succ[x]:
+                        if nxt in body:
+                            out |= live_in[nxt]
+                    kills = {r for l, r in dx.writes if l == 'R' and r < 255 and r not in rr} if unguarded(dx) else set()
+                    reads_x = {r for l, r, _ in dx.reads if l == 'R' and r < 255 and r not in rr}
+                    now = (out - kills) | reads_x
+                    if now != live_in[x]:
+                        live_in[x] = now
+                        changed = True
+            res = (None, frozenset(may_write), frozenset(must_write), frozenset(live_in[entry_idx]), frozenset())
+            pair_cache[entry_idx] = res
+            return res
+
+        def analyze_callee(entry_idx, stack):
+            if entry_idx in callee_cache:
+                return callee_cache[entry_idx]
+            if entry_idx in stack:
+                return None
+            first_at, _, succ, _, room_regs = get_cfg()
+            stack.add(entry_idx)
+            body, rets, nested_info = set(), set(), {}
+            work = [entry_idx]
+            while work:
+                x = work.pop()
+                if x in body:
+                    continue
+                body.add(x)
+                dx = items[x].d
+                if dx.mnemonic == 'RET':
+                    rets.add(x)
+                elif dx.c.name.startswith('call_rel'):
+                    t = first_at.get(items[x].target) if items[x].target is not None else None
+                    if x in accepted_call:
+                        res = analyze_lepc_pair_callee(t) if t is not None else None
+                    else:
+                        res = analyze_callee(t, stack) if t is not None else None
+                    if res is None:
+                        in_cycle = t is not None and t in stack
+                        stack.remove(entry_idx)
+                        if not in_cycle:
+                            callee_cache[entry_idx] = None
+                        return None
+                    nested_info[x] = res
+                elif dx.c.name.startswith(('call', 'jcal')) or (dx.mnemonic in ('BRX', 'JMX', 'JMP') and dx.c.name != 'brx_'):
+                    stack.remove(entry_idx)
+                    callee_cache[entry_idx] = None
+                    return None
+                for nxt in succ[x]:
+                    if nxt not in body:
+                        work.append(nxt)
+            if not rets or any(items[rx].d.c.name != 'ret__REL' or items[rx].target != 0 for rx in rets):
+                stack.remove(entry_idx)
+                callee_cache[entry_idx] = None
+                return None
+
+            # Pass 1: must-origin copy tracking + may_write / must_write
+            init_map = tuple(range(255))
+            in_st = {entry_idx: list(init_map)}
+            in_must = {entry_idx: set()}
+            q = collections.deque([entry_idx])
+            in_q = {entry_idx}
+            may_write = set()
+            while q:
+                x = q.popleft()
+                in_q.remove(x)
+                st = list(in_st[x])
+                mw = set(in_must[x])
+                dx = items[x].d
+                rr = room_regs[x]
+                ug = unguarded(dx)
+                c = copy_src(dx)
+                if c is not None:
+                    rd, rs = c
+                    if rd < 255 and rd not in rr:
+                        may_write.add(rd)
+                        old_v = st[rs] if (rs < 255 and rs not in rr) else None
+                        st[rd] = old_v
+                        if old_v != rd:
+                            mw.add(rd)
+                elif dx.c.name.startswith('call_rel'):
+                    n_may = nested_info[x][1] - rr
+                    may_write |= n_may
+                    for r in n_may:
+                        st[r] = None
+                    if ug:
+                        mw |= (nested_info[x][2] - rr)
+                else:
+                    for l, r in dx.writes:
+                        if l == 'R' and r < 255 and r not in rr:
+                            may_write.add(r)
+                            st[r] = None
+                            if ug:
+                                mw.add(r)
+                for nxt in succ[x]:
+                    if nxt not in body:
+                        continue
+                    if nxt not in in_st:
+                        in_st[nxt] = list(st)
+                        in_must[nxt] = set(mw)
+                        q.append(nxt)
+                        in_q.add(nxt)
+                    else:
+                        changed = False
+                        cur = in_st[nxt]
+                        for r in range(255):
+                            if cur[r] != st[r] and cur[r] is not None:
+                                cur[r] = None
+                                changed = True
+                        new_m = in_must[nxt] & mw
+                        if new_m != in_must[nxt]:
+                            in_must[nxt] = new_m
+                            changed = True
+                        if changed and nxt not in in_q:
+                            in_q.add(nxt)
+                            q.append(nxt)
+            ret_regs = set()
+            must_write = set(ALL_255)
+            for rx in rets:
+                if rx not in in_st:
+                    stack.remove(entry_idx)
+                    callee_cache[entry_idx] = None
+                    return None
+                ra = items[rx].d.ops.get('Ra', 255)
+                v = in_st[rx][ra] if ra < 255 else None
+                if v is None:
+                    stack.remove(entry_idx)
+                    callee_cache[entry_idx] = None
+                    return None
+                ret_regs.add(v)
+                must_write &= in_must[rx]
+            if len(ret_regs) != 1:
+                stack.remove(entry_idx)
+                callee_cache[entry_idx] = None
+                return None
+            ret_reg = next(iter(ret_regs))
+
+            # Backward liveness: exact upward-exposed input reads
+            order = sorted(body, reverse=True)
+            live_in = {x: set() for x in body}
+            changed = True
+            while changed:
+                changed = False
+                for x in order:
+                    dx = items[x].d
+                    rr = room_regs[x]
+                    out = set()
+                    for nxt in succ[x]:
+                        if nxt in body:
+                            out |= live_in[nxt]
+                    if dx.c.name.startswith('call_rel'):
+                        sub = nested_info[x]
+                        reads_x = set(sub[3]) - rr
+                        kills_x = (set(sub[2]) - rr) if unguarded(dx) else set()
+                    else:
+                        reads_x = {r for l, r, _ in dx.reads if l == 'R' and r < 255 and r not in rr}
+                        kills_x = ({r for l, r in dx.writes if l == 'R' and r < 255 and r not in rr}
+                                   if unguarded(dx) else set())
+                    now = (out - kills_x) | reads_x
+                    if now != live_in[x]:
+                        live_in[x] = now
+                        changed = True
+            may_read_inputs = frozenset(live_in[entry_idx])
+
+            # Pass 2: forward union-join may-taint for ret_reg
+            taint_in = {x: set() for x in body}
+            taint_in[entry_idx] = {ret_reg}
+            q = collections.deque([entry_idx])
+            in_q = {entry_idx}
+            while q:
+                x = q.popleft()
+                in_q.remove(x)
+                t = taint_in[x]
+                if not t:
+                    continue
+                dx = items[x].d
+                rr = room_regs[x]
+                c = copy_src(dx)
+                if c is not None:
+                    rd, rs = c
+                    if rd < 255 and rd not in rr:
+                        t_out = set(t)
+                        if rs < 255 and rs not in rr and rs in t:
+                            t_out.add(rd)
+                        else:
+                            t_out.discard(rd)
+                    else:
+                        if rd in rr and rs < 255 and rs not in rr and rs in t:
+                            stack.remove(entry_idx)
+                            callee_cache[entry_idx] = None
+                            return None
+                        t_out = t
+                elif dx.mnemonic == 'RET':
+                    t_out = t
+                elif dx.c.name.startswith('call_rel'):
+                    sub = nested_info[x]
+                    if t & (sub[3] - rr):
+                        stack.remove(entry_idx)
+                        callee_cache[entry_idx] = None
+                        return None
+                    t_out = (t - (sub[2] - rr)) if unguarded(dx) else t
+                else:
+                    if any(l == 'R' and r < 255 and r not in rr and r in t for l, r, _ in dx.reads):
+                        stack.remove(entry_idx)
+                        callee_cache[entry_idx] = None
+                        return None
+                    if unguarded(dx):
+                        t_out = t - {r for l, r in dx.writes if l == 'R' and r < 255 and r not in rr}
+                    else:
+                        t_out = t
+                if not t_out:
+                    continue
+                for nxt in succ[x]:
+                    if nxt in body and not t_out.issubset(taint_in[nxt]):
+                        taint_in[nxt] |= t_out
+                        if nxt not in in_q:
+                            in_q.add(nxt)
+                            q.append(nxt)
+            escaped_regs = frozenset().union(*(taint_in[rx] for rx in rets))
+
+            res = (ret_reg, frozenset(may_write), frozenset(must_write), may_read_inputs, escaped_regs)
+            stack.remove(entry_idx)
+            callee_cache[entry_idx] = res
+            return res
+
         for k, item in enumerate(items):
             name = item.d.c.name
             if name == 'brx_' and 16 * item.origin in self.tables:
-                # Its table is constants of the function (bank 2), read into the register by the
-                # LDC before it: where that reads, the places are to be moved with the code.
                 register = item.d.ops['Ra']
                 define = next((j for j in range(k - 1, -1, -1) if ('R', register) in items[j].d.writes), None)
                 load = items[define].d if define is not None else None
@@ -2468,28 +2930,173 @@ class Function:
                 if not name.startswith('call_rel'):
                     raise Refused('%s at 0x%x: a jump that is not understood' % (item.d.mnemonic, 16 * item.origin))
                 back = 16 * item.origin + 16
-                # The callee decides: when every one of its RETs returns with RET.ABS on the
-                # register of the LEPC immediately before the call, and nothing of it writes
-                # that register, the pair is this call's return address and no MOV of the same
-                # number is one (it may be data). Otherwise the call is an ordinary one:
-                # exactly one MOV of the return address before it, reaching it in a straight
-                # line, is fixed up, as without a LEPC; none or several are refused.
-                pair = k in accepted_call
-                if pair:
+                if k in accepted_call:
                     self.lepc_pairs.append((16 * items[k - 1].origin, 16 * item.origin))
-                else:
-                    found = [j for j in movs.get(back, [])]
-                    if len(found) != 1 or found[0] > k:
-                        raise Refused('the return address of the call at 0x%x is not given by exactly one MOV' % (16 * item.origin))
+                    continue
+                found = movs.get(back, [])
+                straight_ok = False
+                if len(found) == 1 and found[0] <= k:
                     j = found[0]
                     register = items[j].d.ops['Rd']
-                    for between in items[j + 1:k]:
-                        if ('R', register) in between.d.writes or (between.first and 16 * between.origin in self.targets) or between.d.kind == 'BRU':
-                            raise Refused('the return address of the call at 0x%x does not reach it in a straight line' % (16 * item.origin))
+                    if not any(('R', register) in between.d.writes or (between.first and 16 * between.origin in self.targets) or between.d.kind == 'BRU'
+                               for between in items[j + 1:k]):
+                        items[j].fix = back
+                        straight_ok = True
+                if straight_ok:
+                    continue
+                if item.target is None:
+                    if len(found) != 1 or found[0] > k:
+                        raise Refused('the return address of the call at 0x%x is not given by exactly one MOV' % (16 * item.origin))
+                    raise Refused('the return address of the call at 0x%x does not reach it in a straight line' % (16 * item.origin))
+
+                first_at, is_entry, succ, preds, room_regs = get_cfg()
+                t = first_at.get(item.target)
+                callee = analyze_callee(t, set()) if t is not None else None
+                if callee is None:
+                    raise Refused('the callee of the call at 0x%x does not take its return address in one register' % (16 * item.origin))
+                ret_reg, _, must_write, may_read_inputs, escaped_regs = callee
+                if is_entry[k] or not preds[k]:
+                    raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+                vis, defs = set(), set()
+                w = list(preds[k])
+                while w:
+                    p = w.pop()
+                    if p in vis:
+                        continue
+                    vis.add(p)
+                    itp = items[p]
+                    dp = itp.d
+                    if ret_reg in room_regs[p]:
+                        if is_entry[p] or not preds[p]:
+                            raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+                        w.extend(preds[p])
+                        continue
+                    if dp.c.name.startswith('call_rel'):
+                        pt = first_at.get(itp.target) if itp.target is not None else None
+                        if p in accepted_call:
+                            pres = analyze_lepc_pair_callee(pt) if pt is not None else None
+                        else:
+                            pres = analyze_callee(pt, set()) if pt is not None else None
+                        if pres is None or ret_reg in pres[1] or is_entry[p] or not preds[p]:
+                            raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+                        w.extend(preds[p])
+                        continue
+                    if dp.c.name.startswith(('call', 'jcal')):
+                        raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+                    if any(l == 'R' and r == ret_reg for l, r in dp.writes):
+                        if unguarded(dp) and itp.first and itp.what == 'same' and full_mask_imm(itp) == back:
+                            defs.add(p)
+                        else:
+                            raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+                    else:
+                        if is_entry[p] or not preds[p]:
+                            raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+                        w.extend(preds[p])
+                if not defs:
+                    raise Refused('the return address of the call at 0x%x does not reach it on every path' % (16 * item.origin))
+
+                taint_in = [set() for _ in range(len(items))]
+                fq = collections.deque()
+                in_fq = set()
+                for j in defs:
+                    for s in succ[j]:
+                        if ret_reg not in taint_in[s]:
+                            taint_in[s].add(ret_reg)
+                            if s not in in_fq:
+                                in_fq.add(s)
+                                fq.append(s)
+                while fq:
+                    x = fq.popleft()
+                    in_fq.remove(x)
+                    tset = taint_in[x]
+                    if not tset:
+                        continue
+                    if x in defs:
+                        t_out = tset | {ret_reg}
+                    elif x == k:
+                        other = tset - {ret_reg}
+                        if other & may_read_inputs:
+                            raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                        t_out = set(other - must_write) if unguarded(item.d) else set(other)
+                        if ret_reg in tset:
+                            t_out |= escaped_regs
+                            if not unguarded(item.d):
+                                t_out.add(ret_reg)
+                    else:
+                        itx = items[x]
+                        dx = itx.d
+                        rr = room_regs[x]
+                        c = copy_src(dx)
+                        if c is not None:
+                            rd, rs = c
+                            if rd < 255 and rd not in rr:
+                                t_out = set(tset)
+                                if rs < 255 and rs not in rr and rs in tset:
+                                    t_out.add(rd)
+                                else:
+                                    t_out.discard(rd)
+                            else:
+                                if rd in rr and rs < 255 and rs not in rr and rs in tset:
+                                    raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                                t_out = tset
+                        elif dx.mnemonic == 'RET':
+                            if any(l == 'R' and r < 255 and r not in rr and r in tset for l, r, _ in dx.reads):
+                                raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                            rev_vis = {x}
+                            rw = [x]
+                            while rw:
+                                u = rw.pop()
+                                if is_entry[u]:
+                                    raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                                for p in preds[u]:
+                                    if p not in rev_vis:
+                                        rev_vis.add(p)
+                                        rw.append(p)
+                            any_caller = False
+                            for cid, itc in enumerate(items):
+                                if itc.d.c.name.startswith('call_rel') and itc.target is not None:
+                                    ti = first_at.get(itc.target)
+                                    if ti is not None and ti in rev_vis:
+                                        any_caller = True
+                                        for s in succ[cid]:
+                                            if not tset.issubset(taint_in[s]):
+                                                taint_in[s] |= tset
+                                                if s not in in_fq:
+                                                    in_fq.add(s)
+                                                    fq.append(s)
+                            if not any_caller:
+                                raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                            t_out = tset
+                        elif dx.c.name.startswith('call_rel'):
+                            pt = first_at.get(itx.target) if itx.target is not None else None
+                            if x in accepted_call:
+                                pres = analyze_lepc_pair_callee(pt) if pt is not None else None
+                            else:
+                                pres = analyze_callee(pt, set()) if pt is not None else None
+                            if pres is None or (tset & (pres[3] - rr)):
+                                raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                            t_out = (tset - (pres[2] - rr)) if unguarded(dx) else tset
+                        elif dx.c.name.startswith(('call', 'jcal')) or (dx.mnemonic == 'BRX' and 16 * itx.origin not in self.tables) or dx.mnemonic in ('JMX', 'JMP'):
+                            raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                        else:
+                            if any(l == 'R' and r < 255 and r not in rr and r in tset for l, r, _ in dx.reads):
+                                raise Refused('the return address of the call at 0x%x is read as data' % (16 * item.origin))
+                            if unguarded(dx):
+                                t_out = tset - {r for l, r in dx.writes if l == 'R' and r < 255 and r not in rr}
+                            else:
+                                t_out = tset
+                    if not t_out:
+                        continue
+                    for s in succ[x]:
+                        if not t_out.issubset(taint_in[s]):
+                            taint_in[s] |= t_out
+                            if s not in in_fq:
+                                in_fq.add(s)
+                                fq.append(s)
+
+                for j in sorted(defs):
                     items[j].fix = back
             elif name.startswith('call_abs'):
-                # Through a register: the address to return to is the program counter (LEPC) plus the
-                # difference of two numbers, added by the IADD3 that reads the three.
                 lepc = next((j for j in range(k - 1, max(k - 16, -1), -1) if items[j].d.mnemonic == 'LEPC'), None)
                 if lepc is None:
                     raise Refused('a call through a register at 0x%x without LEPC before it' % (16 * item.origin))
@@ -2946,6 +3553,7 @@ def translate(data, mc=None, listing=None, lives=None):
         # section calls are weak symbols): it is entered there, not at the start of the section.
         if symbol[1] & 15 == 2 and symbol[1] >> 4 == 1 and symbol[4] != 0 and symbol[3] in functions:
             functions[symbol[3]].entered_inside = True
+            functions[symbol[3]].entered_at.append(symbol[4])
     for i in sorted(holders | named):
         # A relocation that names a place in code: the place moves with the translation, and
         # nothing here carries that over. The function it names and the function it is in.

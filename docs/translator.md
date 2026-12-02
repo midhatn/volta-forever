@@ -390,9 +390,15 @@ A call gives its callee a return address as an immediate: `MOV R26, 0x180`
 before `CALL.REL`, or `LEPC` (read the program counter) with two immediates
 added to it before an indirect call. When the translator inserts or removes
 instructions, those numbers must follow. The translator finds them by their
-structure (the `MOV` whose value matches the return point and whose register
-reaches the call; the two terms of the `LEPC` addition), and refuses the
-function when it cannot.
+structure (the two terms of the `LEPC` addition for an indirect call; for a
+`CALL.REL` not paired with `LEPC`, first checking the straight-line single-`MOV`
+rule so existing translations including loop-invariant `MOV`s stay unchanged,
+and otherwise resolving reaching `MOV R, imm` definitions across branches,
+`BSSY`/`BREAK` convergence barriers, and matched `room` brackets, backed by
+two-pass callee `RET.REL`/liveness/escape analysis — handling intervening `LEPC`
+pairs — and caller forward may-taint plus interprocedural `RET` return-escape
+checks so colliding data `MOV`s remain untouched and ambiguous or escaping
+paths refuse), and refuses the function when it cannot.
 
 A direct call may also have its return address from a `LEPC` immediately before
 it, when its callee returns by `RET.ABS.NODEC R30 0x20`: the `LEPC` reads its own

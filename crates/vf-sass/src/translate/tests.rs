@@ -359,6 +359,7 @@ fn make_borrow_func(instrs: &[Uses], registers: u32, uniform: &[u32], pairs: &[u
         needs_lane: false,
         product_count: 0,
         entered_inside: false,
+        entered_at: vec![],
         ampere: false,
         ampere_ops: HashMap::new(),
     }
@@ -918,6 +919,7 @@ fn r1_depth_through_iadd3() {
         needs_lane: false,
         product_count: 0,
         entered_inside: false,
+        entered_at: vec![],
         ampere: false,
         ampere_ops: HashMap::new(),
     };
@@ -2673,4 +2675,802 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
             assert_ne!((next >> WAIT) & (1 << ARRIVES), 0, "VF_BORROW={borrow} +{origin:#x}");
         }
     }
+}
+
+fn make_call_rel_item(
+    idx: usize,
+    name: &str,
+    operands: &[(&str, u32)],
+    target: Option<u64>,
+    what: &'static str,
+    what_detail: Option<String>,
+) -> Item {
+    let mut dec70 = Decoder::new(70);
+    let ops: Vec<(&str, assemble::OpVal)> = operands.iter().map(|&(k, v)| (k, assemble::OpVal::Int(v))).collect();
+    let put_operands = |mut w: u128, dec: &mut Decoder, subset: &[(&str, u32)]| -> u128 {
+        if subset.is_empty() {
+            return w;
+        }
+        let base_d = dec.decode(w).unwrap_or_else(|| panic!("decode base {name} failed"));
+        let cls = &crate::generated::classes::VF_CLASSES[base_d.class_id as usize];
+        let op_specs = &crate::generated::classes::VF_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+        for &(k, v) in subset {
+            let &(_, field_id, scale, op_kind) = op_specs
+                .iter()
+                .find(|&&(nid, _, _, _)| crate::generated::fields::OP_NAMES[nid as usize] == k)
+                .unwrap_or_else(|| panic!("operand {k} not found on {name}"));
+            let actual = if op_kind == 2 && scale > 0 {
+                debug_assert_eq!(v % scale as u32, 0);
+                v as u64 / scale as u64
+            } else {
+                v as u64
+            };
+            w = crate::field::put(field_id, w, actual);
+        }
+        w
+    };
+    let word = if let Some(w) = assemble::assemble(name, &ops) {
+        let extra: Vec<(&str, u32)> = operands.iter().copied().filter(|&(k, _)| k.contains('@')).collect();
+        put_operands(w, &mut dec70, &extra)
+    } else {
+        let base = match name {
+            "mov__RuIR_RI" => 0x000fc20000000f00_0000005000087802_u128,
+            "call_rel__RIR" => 0x000fc20003800000_0000000000007944_u128,
+            "ret__REL" => 0x000fc20003800000_0000000008007950_u128,
+            "bssy_" => 0x000fc20003800000_0000000000007945_u128,
+            "bsync_" => 0x000fc20003800000_0000000000007941_u128,
+            "lepc_" => 0x008fe40000000000_000000000080734e_u128,
+            "ret__ABS" => 0x140fea0003e00000_0000002080007950_u128,
+            "call_abs__RRR" => 0x002fea0003c00000_0000000002007343_u128,
+            _ => panic!("assemble {name} failed"),
+        };
+        put_operands(base, &mut dec70, operands)
+    };
+    let mut item = Item::new(word, idx, what, false);
+    item.first = true;
+    item.target = target;
+    item.what_detail = what_detail;
+    let decoded = dec70.decode_arc(word).unwrap_or_else(|| panic!("decode {name} failed"));
+    assert_eq!(decoded.name, name);
+    item.d = Some(decoded);
+    item
+}
+
+fn empty_func_data(len: usize) -> FuncData {
+    let mut fd = make_borrow_func(&[], 32, &[], &[], false);
+    let mut dec75 = Decoder::new(75);
+    let nop_word: u128 = 0x000fc00000000000_0000000000007918;
+    fd.src = (0..len).map(|_| dec75.decode(nop_word).unwrap()).collect();
+    fd
+}
+
+#[test]
+fn call_rel_multi_predecessor_and_barriers_preserve_all_reaching_movs() {
+    let mut items = vec![
+        make_call_rel_item(0, "bra_", &[("Pg", 0)], Some(0x30), "same", None),
+        make_call_rel_item(1, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x50)], None, "same", None),
+        make_call_rel_item(2, "bra_", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x50)], None, "same", None),
+        make_call_rel_item(4, "call_rel__RIR", &[], Some(0x60), "same", None),
+        make_call_rel_item(5, "exit_", &[], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd = empty_func_data(items.len());
+    super::return_addr::return_addresses(&mut items, &[0x30, 0x40, 0x60], &fd).unwrap();
+    assert_eq!(items[1].fix, Some(0x50));
+    assert_eq!(items[3].fix, Some(0x50));
+
+    let mut bad = vec![
+        make_call_rel_item(0, "bra_", &[("Pg", 0)], Some(0x30), "same", None),
+        make_call_rel_item(
+            1,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 8), ("Ra", 0), ("Rb", 1), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(2, "bra_", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x60)], None, "same", None),
+        make_call_rel_item(4, "nop_", &[], None, "same", None),
+        make_call_rel_item(5, "call_rel__RIR", &[], Some(0x70), "same", None),
+        make_call_rel_item(6, "exit_", &[], None, "same", None),
+        make_call_rel_item(7, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_bad = empty_func_data(bad.len());
+    assert!(super::return_addr::return_addresses(&mut bad, &[0x30, 0x40, 0x70], &fd_bad).is_err());
+
+    let mut pred = vec![
+        make_call_rel_item(
+            0,
+            "mov__RuIR_RI",
+            &[("Pg", 0), ("Rd", 8), ("Sb", 0x20)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(2, "exit_", &[], None, "same", None),
+        make_call_rel_item(3, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    // Wait: guarded MOV at 0 with straight line 0->1 is accepted by 0.1.7 fallback; with a branch target between them it enters CFG and refuses.
+    let mut pred_cfg = vec![
+        make_call_rel_item(
+            0,
+            "mov__RuIR_RI",
+            &[("Pg", 0), ("Rd", 8), ("Sb", 0x30)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let _ = &mut pred;
+    let fd_pred = empty_func_data(pred_cfg.len());
+    assert!(super::return_addr::return_addresses(&mut pred_cfg, &[0x10, 0x40], &fd_pred).is_err());
+
+    let mut missing = vec![
+        make_call_rel_item(0, "bra_", &[("Pg", 0)], Some(0x20), "same", None),
+        make_call_rel_item(1, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x40)], None, "same", None),
+        make_call_rel_item(2, "nop_", &[], None, "same", None),
+        make_call_rel_item(3, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(4, "exit_", &[], None, "same", None),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_miss = empty_func_data(missing.len());
+    assert!(super::return_addr::return_addresses(&mut missing, &[0x20, 0x50], &fd_miss).is_err());
+
+    let mut bssy_items = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 20), ("Sb", 0x50)], None, "same", None),
+        make_call_rel_item(1, "bssy_", &[("barReg", 0)], Some(0x50), "same", None),
+        make_call_rel_item(2, "bra_", &[("Pg", 0)], Some(0x40), "same", None),
+        make_call_rel_item(3, "nop_", &[], None, "same", None),
+        make_call_rel_item(4, "call_rel__RIR", &[], Some(0x70), "same", None),
+        make_call_rel_item(5, "bsync_", &[("barReg", 0)], None, "same", None),
+        make_call_rel_item(6, "exit_", &[], None, "same", None),
+        make_call_rel_item(7, "ret__REL", &[("Ra", 20)], Some(0), "same", None),
+    ];
+    let fd_bssy = empty_func_data(bssy_items.len());
+    super::return_addr::return_addresses(&mut bssy_items, &[0x40, 0x50, 0x70], &fd_bssy).unwrap();
+    assert_eq!(bssy_items[0].fix, Some(0x50));
+
+    let mut away = make_call_rel_item(1, "nop_", &[], None, "room: away", Some("room: R8 away".into()));
+    away.first = true;
+    let mut inner = make_call_rel_item(1, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0)], None, "same", None);
+    inner.first = false;
+    let mut back_room = make_call_rel_item(
+        1,
+        "mov__RuIR_RI",
+        &[("Rd", 8), ("Sb", 0)],
+        None,
+        "room: back",
+        Some("room: R8 back".into()),
+    );
+    back_room.first = false;
+    let mut room_items = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        away,
+        inner,
+        back_room,
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_room = empty_func_data(room_items.len());
+    super::return_addr::return_addresses(&mut room_items, &[0x40], &fd_room).unwrap();
+    assert_eq!(room_items[0].fix, Some(0x30));
+}
+
+#[test]
+fn call_rel_data_constant_collision_and_data_reads_enforced() {
+    let mut ok_items = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 20), ("Sb", 0x40)], None, "same", None),
+        make_call_rel_item(1, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x40)], None, "same", None),
+        make_call_rel_item(2, "nop_", &[], None, "same", None),
+        make_call_rel_item(3, "call_rel__RIR", &[], Some(0x60), "same", None),
+        make_call_rel_item(
+            4,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 20), ("Rb", 1), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(5, "exit_", &[], None, "same", None),
+        make_call_rel_item(6, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(7, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0)], None, "same", None),
+        make_call_rel_item(8, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+    ];
+    let fd_ok = empty_func_data(ok_items.len());
+    super::return_addr::return_addresses(&mut ok_items, &[0x20, 0x60], &fd_ok).unwrap();
+    assert_eq!(ok_items[0].fix, None);
+    assert_eq!(ok_items[1].fix, Some(0x40));
+
+    let mut pre_read = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x40)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(
+            2,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(3, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(4, "exit_", &[], None, "same", None),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_pre = empty_func_data(pre_read.len());
+    assert!(super::return_addr::return_addresses(&mut pre_read, &[0x10, 0x50], &fd_pre).is_err());
+
+    let mut sib_read = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x40)], None, "same", None),
+        make_call_rel_item(1, "bra_", &[("Pg", 0)], Some(0x40), "same", None),
+        make_call_rel_item(2, "bra_", &[], Some(0x30), "same", None),
+        make_call_rel_item(3, "call_rel__RIR", &[], Some(0x60), "same", None),
+        make_call_rel_item(
+            4,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(5, "exit_", &[], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_sib = empty_func_data(sib_read.len());
+    assert!(super::return_addr::return_addresses(&mut sib_read, &[0x30, 0x40, 0x60], &fd_sib).is_err());
+
+    let mut post_read = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(
+            3,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(4, "exit_", &[], None, "same", None),
+        make_call_rel_item(5, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+    ];
+    let fd_post = empty_func_data(post_read.len());
+    assert!(super::return_addr::return_addresses(&mut post_read, &[0x10, 0x50], &fd_post).is_err());
+
+    let mut callee_read = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "nop_", &[], None, "same", None),
+        make_call_rel_item(
+            5,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_callee = empty_func_data(callee_read.len());
+    assert!(super::return_addr::return_addresses(&mut callee_read, &[0x10, 0x50], &fd_callee).is_err());
+}
+
+#[test]
+fn call_rel_colliding_data_constant_kernel_translates_and_keeps_data_mov() {
+    let cubin = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/kernels/translate/k_call_rel_mov.sm75.cubin"
+    ));
+    let mut decoder = Decoder::new(70);
+    for borrow in [Options::default().borrow, 8] {
+        let options = Options {
+            borrow,
+            ..Options::default()
+        };
+        let result = translate_with_options(cubin, true, &options).unwrap();
+        assert!(
+            result.report.iter().all(|f| f.refused.is_none()),
+            "refused under borrow={borrow:?}: {:?}",
+            result.report
+        );
+        let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let code = &out.sections[out.section(".text.k_call_rel_collision").unwrap()].data;
+        let map = result.map.as_ref().unwrap();
+        let at = |old_off: u64| -> u128 {
+            let (_, new_off, _, _) = map
+                .iter()
+                .find(|(f, _, old, w)| f == "k_call_rel_collision" && *old == old_off && w == "same")
+                .unwrap();
+            let pos = *new_off as usize;
+            u128::from_le_bytes(code[pos..pos + 16].try_into().unwrap())
+        };
+        let new_back = map
+            .iter()
+            .find(|(f, _, old, _)| f == "k_call_rel_collision" && *old == 0x120)
+            .map(|(_, new_off, _, _)| *new_off as u32)
+            .unwrap();
+        assert!(new_back > 0x120, "expected shifted return target, got 0x{new_back:x}");
+        let d_ret_mov = decoder.decode(at(0x100)).unwrap();
+        let d_data_mov = decoder.decode(at(0x120)).unwrap();
+        assert_eq!(d_ret_mov.op_or_name("Sb", 0), new_back);
+        assert_eq!(d_data_mov.op_or_name("Sb", 0), 0x120);
+    }
+}
+
+#[test]
+fn call_rel_guarded_ret_follows_fallthrough_path() {
+    let mut ok_fallthrough = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Pg", 0), ("Ra", 8)], Some(0), "same", None),
+        make_call_rel_item(5, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+    ];
+    let fd_ok = empty_func_data(ok_fallthrough.len());
+    assert!(super::return_addr::return_addresses(&mut ok_fallthrough, &[0x10, 0x40], &fd_ok).is_ok());
+    assert_eq!(ok_fallthrough[0].fix, Some(0x30));
+
+    let mut data_read_fallthrough = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Pg", 0), ("Ra", 8)], Some(0), "same", None),
+        make_call_rel_item(
+            5,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_read = empty_func_data(data_read_fallthrough.len());
+    assert!(super::return_addr::return_addresses(&mut data_read_fallthrough, &[0x10, 0x40], &fd_read).is_err());
+
+    let mut conflict_fallthrough = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Pg", 0), ("Ra", 8)], Some(0), "same", None),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 9)], Some(0), "same", None),
+    ];
+    let fd_conflict = empty_func_data(conflict_fallthrough.len());
+    assert!(super::return_addr::return_addresses(&mut conflict_fallthrough, &[0x10, 0x40], &fd_conflict).is_err());
+}
+
+#[test]
+fn call_rel_loop_invariant_mov_and_cfg_paths() {
+    // 1. Straight-line loop-invariant MOV outside loop (`hdr` is CALL.REL itself):
+    //   0: MOV R8, 0x20
+    //   1: CALL.REL -> 4 (0x40), back = 0x20
+    //   2: @P0 BRA -> 1 (0x10)
+    //   3: EXIT
+    //   4: MOV R8, 0x0   (clobbers R8? Wait: loop-invariant without clobber so R8 stays 0x20 around back-edge)
+    //   Wait: if callee clobbers R8 on first iteration, second iteration wouldn't have R8 == 0x20!
+    //   Here callee preserves R8 and returns via RET.REL R8 (or reads nothing).
+    let mut straight_loop = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x20)], None, "same", None),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(2, "bra_", &[("Pg", 0)], Some(0x10), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd1 = empty_func_data(straight_loop.len());
+    super::return_addr::return_addresses(&mut straight_loop, &[0x10, 0x40], &fd1).unwrap();
+    assert_eq!(straight_loop[0].fix, Some(0x20));
+
+    // 2. Non-straight-line loop-invariant MOV outside loop (`NOP` at loop header):
+    //   0: MOV R8, 0x30
+    //   1: NOP (loop header, target 0x10)
+    //   2: CALL.REL -> 5 (0x50), back = 0x30
+    //   3: @P0 BRA -> 1 (0x10)
+    //   4: EXIT
+    //   5: RET.REL R8
+    let mut cfg_loop = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(3, "bra_", &[("Pg", 0)], Some(0x10), "same", None),
+        make_call_rel_item(4, "exit_", &[], None, "same", None),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd2 = empty_func_data(cfg_loop.len());
+    super::return_addr::return_addresses(&mut cfg_loop, &[0x10, 0x50], &fd2).unwrap();
+    assert_eq!(cfg_loop[0].fix, Some(0x30));
+}
+
+#[test]
+fn call_rel_straight_line_fallback_preserves_zero_one_seven_cases() {
+    // 1. Callee with STL/LDL reloading R8 (clobbers in CFG, accepted by 0.1.7 fallback).
+    let mut stl_ldl = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x20)], None, "same", None),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(2, "exit_", &[], None, "same", None),
+        make_call_rel_item(
+            3,
+            "stl__sImmOffset",
+            &[("Ra", 1), ("Rb", 8), ("Ra_offset", 0), ("Pg", 7), ("Pg_not", 0)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(
+            4,
+            "ldl__sImmOffset",
+            &[("Rd", 8), ("Ra", 1), ("Ra_offset", 0), ("dst_wr_sb", 4)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd1 = empty_func_data(stl_ldl.len());
+    super::return_addr::return_addresses(&mut stl_ldl, &[0x30], &fd1).unwrap();
+    assert_eq!(stl_ldl[0].fix, Some(0x20));
+
+    // 2. Callee containing CALL.ABS (refused by CFG, accepted by 0.1.7 fallback).
+    let mut with_call_abs = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x20)], None, "same", None),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(2, "exit_", &[], None, "same", None),
+        make_call_rel_item(3, "lepc_", &[("Rd", 4)], None, "same", None),
+        make_call_rel_item(4, "mov__RuIR_RI", &[("Rd", 6), ("Sb", 0x80)], None, "same", None),
+        make_call_rel_item(5, "mov__RuIR_RI", &[("Rd", 7), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(
+            6,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 2), ("Ra", 4), ("Rb", 6), ("Rc", 7), ("Rc@negate", 1)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(7, "call_abs__RRR", &[("Ra", 2)], None, "same", None),
+        make_call_rel_item(8, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd2 = empty_func_data(with_call_abs.len());
+    super::return_addr::return_addresses(&mut with_call_abs, &[0x30], &fd2).unwrap();
+    assert_eq!(with_call_abs[0].fix, Some(0x20));
+
+    // 3. Recursive callee (refused by CFG, accepted by 0.1.7 straight-line fallback).
+    let mut recursive = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x20)], None, "same", None),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(2, "exit_", &[], None, "same", None),
+        make_call_rel_item(3, "bra_", &[("Pg", 0)], Some(0x60), "same", None),
+        make_call_rel_item(4, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x60)], None, "same", None),
+        make_call_rel_item(5, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd3 = empty_func_data(recursive.len());
+    super::return_addr::return_addresses(&mut recursive, &[0x30, 0x60], &fd3).unwrap();
+    assert_eq!(recursive[0].fix, Some(0x20));
+    assert_eq!(recursive[4].fix, Some(0x60));
+
+    // 4. Guarded straight-line MOV (accepted by 0.1.7 fallback).
+    let mut guarded_straight = vec![
+        make_call_rel_item(
+            0,
+            "mov__RuIR_RI",
+            &[("Pg", 0), ("Rd", 8), ("Sb", 0x20)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(2, "exit_", &[], None, "same", None),
+        make_call_rel_item(3, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd4 = empty_func_data(guarded_straight.len());
+    super::return_addr::return_addresses(&mut guarded_straight, &[0x30], &fd4).unwrap();
+    assert_eq!(guarded_straight[0].fix, Some(0x20));
+
+    // 5. Partial-mask MOV: accepted by 0.1.7 fallback when straight-line, refused on CFG path.
+    let mut partial_straight = vec![
+        make_call_rel_item(
+            0,
+            "mov__RuIR_RI",
+            &[("Rd", 8), ("Sb", 0x20), ("PixMaskU04", 3)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(1, "call_rel__RIR", &[], Some(0x30), "same", None),
+        make_call_rel_item(2, "exit_", &[], None, "same", None),
+        make_call_rel_item(3, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd5 = empty_func_data(partial_straight.len());
+    super::return_addr::return_addresses(&mut partial_straight, &[0x30], &fd5).unwrap();
+    assert_eq!(partial_straight[0].fix, Some(0x20));
+
+    let mut partial_cfg = vec![
+        make_call_rel_item(
+            0,
+            "mov__RuIR_RI",
+            &[("Rd", 8), ("Sb", 0x30), ("PixMaskU04", 3)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd6 = empty_func_data(partial_cfg.len());
+    assert!(super::return_addr::return_addresses(&mut partial_cfg, &[0x10, 0x40], &fd6).is_err());
+}
+
+#[test]
+fn call_rel_callee_must_value_join_read_refused() {
+    let mut items = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "bra_", &[("Pg", 0)], Some(0x70), "same", None),
+        make_call_rel_item(5, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(6, "bra_", &[], Some(0x80), "same", None),
+        make_call_rel_item(7, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(
+            8,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 2), ("Rb", 3), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(9, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+    ];
+    let fd = empty_func_data(items.len());
+    assert!(super::return_addr::return_addresses(&mut items, &[0x10, 0x40, 0x70, 0x80], &fd).is_err());
+}
+
+#[test]
+fn call_rel_callee_copy_escapes_to_caller_read_refused() {
+    let mut bad = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(
+            3,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 9), ("Rb", 1), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(4, "exit_", &[], None, "same", None),
+        make_call_rel_item(5, "mov__RRR_RR", &[("Rd", 9), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(6, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(7, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0)], None, "same", None),
+        make_call_rel_item(8, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+    ];
+    let fd = empty_func_data(bad.len());
+    assert!(super::return_addr::return_addresses(&mut bad, &[0x10, 0x50], &fd).is_err());
+}
+
+#[test]
+fn call_rel_caller_guarded_write_and_call_abs_post_read_refused() {
+    let mut guarded_kill = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x60), "same", None),
+        make_call_rel_item(
+            3,
+            "mov__RuIR_RI",
+            &[("Pg", 0), ("Rd", 8), ("Sb", 0)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(
+            4,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(5, "exit_", &[], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd1 = empty_func_data(guarded_kill.len());
+    assert!(super::return_addr::return_addresses(&mut guarded_kill, &[0x10, 0x60], &fd1).is_err());
+
+    let mut post_call_abs = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x50), "same", None),
+        make_call_rel_item(3, "call_abs__RRR", &[("Ra", 2)], None, "same", None),
+        make_call_rel_item(4, "exit_", &[], None, "same", None),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd2 = empty_func_data(post_call_abs.len());
+    assert!(super::return_addr::return_addresses(&mut post_call_abs, &[0x10, 0x50], &fd2).is_err());
+}
+
+#[test]
+fn call_rel_entry_zero_and_entered_at_missing_def_refused() {
+    // 1. Entry 0 has a back-edge targeting 0 (`0x00`), with an entry path skipping MOV:
+    //   0: @P0 BRA -> 2 (0x20)
+    //   1: MOV R8, 0x50
+    //   2: NOP
+    //   3: CALL.REL -> 6 (0x60)
+    //   4: @P0 BRA -> 0 (0x00)
+    //   5: EXIT
+    //   6: RET.REL R8
+    let mut entry_zero = vec![
+        make_call_rel_item(0, "bra_", &[("Pg", 0)], Some(0x20), "same", None),
+        make_call_rel_item(1, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x40)], None, "same", None),
+        make_call_rel_item(2, "nop_", &[], None, "same", None),
+        make_call_rel_item(3, "call_rel__RIR", &[], Some(0x60), "same", None),
+        make_call_rel_item(4, "bra_", &[("Pg", 0)], Some(0x00), "same", None),
+        make_call_rel_item(5, "exit_", &[], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd1 = empty_func_data(entry_zero.len());
+    assert!(super::return_addr::return_addresses(&mut entry_zero, &[0x00, 0x20, 0x60], &fd1).is_err());
+
+    // 2. Nonzero `entered_at = [0x10]` falls through past MOV at 0x00 into CALL.REL:
+    let mut nonzero_entry = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let mut fd2 = empty_func_data(nonzero_entry.len());
+    fd2.entered_inside = true;
+    fd2.entered_at = vec![0x10];
+    assert!(super::return_addr::return_addresses(&mut nonzero_entry, &[0x10, 0x40], &fd2).is_err());
+}
+
+#[test]
+fn call_rel_callee_ret_second_predicate_pp_fallthrough() {
+    let mut ok = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Pp", 0), ("Ra", 8)], Some(0), "same", None),
+        make_call_rel_item(5, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+    ];
+    let fd_ok = empty_func_data(ok.len());
+    super::return_addr::return_addresses(&mut ok, &[0x10, 0x40], &fd_ok).unwrap();
+    assert_eq!(ok[0].fix, Some(0x30));
+
+    let mut read_fall = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Pp", 0), ("Ra", 8)], Some(0), "same", None),
+        make_call_rel_item(
+            5,
+            "iadd3_noimm__RRR_RRR",
+            &[("Rd", 0), ("Ra", 8), ("Rb", 2), ("Rc", 255)],
+            None,
+            "same",
+            None,
+        ),
+        make_call_rel_item(6, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+    ];
+    let fd_r = empty_func_data(read_fall.len());
+    assert!(super::return_addr::return_addresses(&mut read_fall, &[0x10, 0x40], &fd_r).is_err());
+
+    let mut conflict = vec![
+        make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x30)], None, "same", None),
+        make_call_rel_item(1, "nop_", &[], None, "same", None),
+        make_call_rel_item(2, "call_rel__RIR", &[], Some(0x40), "same", None),
+        make_call_rel_item(3, "exit_", &[], None, "same", None),
+        make_call_rel_item(4, "ret__REL", &[("Pp", 0), ("Ra", 8)], Some(0), "same", None),
+        make_call_rel_item(5, "ret__REL", &[("Ra", 9)], Some(0), "same", None),
+    ];
+    let fd_c = empty_func_data(conflict.len());
+    assert!(super::return_addr::return_addresses(&mut conflict, &[0x10, 0x40], &fd_c).is_err());
+}
+
+#[test]
+fn call_rel_interprocedural_ret_return_escape_enforced() {
+    // Main (0x00) calls sub1 (0x40) via CALL.REL; sub1 moves 0x70 to R8 and calls sub2 (0x90),
+    // which copies R8 -> R9 and returns via R2 without killing R9; sub1 then returns via R10
+    // leaving R9 tainted back into Main!
+    let make_prog = |read_after: bool| {
+        let post = if read_after {
+            make_call_rel_item(
+                2,
+                "iadd3_noimm__RRR_RRR",
+                &[("Rd", 0), ("Ra", 9), ("Rb", 1), ("Rc", 255)],
+                None,
+                "same",
+                None,
+            )
+        } else {
+            make_call_rel_item(2, "mov__RuIR_RI", &[("Rd", 9), ("Sb", 0)], None, "same", None)
+        };
+        vec![
+            make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 10), ("Sb", 0x20)], None, "same", None),
+            make_call_rel_item(1, "call_rel__RIR", &[], Some(0x40), "same", None),
+            post,
+            make_call_rel_item(3, "exit_", &[], None, "same", None),
+            make_call_rel_item(4, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x70)], None, "same", None),
+            make_call_rel_item(5, "nop_", &[], None, "same", None),
+            make_call_rel_item(6, "call_rel__RIR", &[], Some(0x90), "same", None),
+            make_call_rel_item(7, "ret__REL", &[("Ra", 10)], Some(0), "same", None),
+            make_call_rel_item(8, "nop_", &[], None, "same", None),
+            make_call_rel_item(9, "mov__RRR_RR", &[("Rd", 9), ("Rb", 8)], None, "same", None),
+            make_call_rel_item(10, "mov__RRR_RR", &[("Rd", 2), ("Rb", 8)], None, "same", None),
+            make_call_rel_item(11, "ret__REL", &[("Ra", 2)], Some(0), "same", None),
+        ]
+    };
+
+    let mut bad = make_prog(true);
+    let fd = empty_func_data(bad.len());
+    assert!(super::return_addr::return_addresses(&mut bad, &[0x40, 0x50, 0x90], &fd).is_err());
+
+    let mut ok = make_prog(false);
+    super::return_addr::return_addresses(&mut ok, &[0x40, 0x50, 0x90], &fd).unwrap();
+    assert_eq!(ok[0].fix, Some(0x20));
+    assert_eq!(ok[4].fix, Some(0x70));
+}
+
+#[test]
+fn call_rel_intervening_lepc_pair_in_cfg() {
+    let make_prog = |clobber_r8: bool| {
+        let mut dec75 = Decoder::new(75);
+        let pair_body = if clobber_r8 {
+            make_call_rel_item(
+                5,
+                "iadd3_noimm__RRR_RRR",
+                &[("Rd", 8), ("Ra", 0), ("Rb", 1), ("Rc", 255)],
+                None,
+                "same",
+                None,
+            )
+        } else {
+            make_call_rel_item(5, "nop_", &[], None, "same", None)
+        };
+        let items = vec![
+            make_call_rel_item(0, "mov__RuIR_RI", &[("Rd", 8), ("Sb", 0x40)], None, "same", None),
+            make_call_rel_item(1, "lepc_", &[("Rd", 4)], None, "same", None),
+            make_call_rel_item(2, "call_rel__RIR", &[], Some(0x50), "same", None),
+            make_call_rel_item(3, "call_rel__RIR", &[], Some(0x70), "same", None),
+            make_call_rel_item(4, "exit_", &[], None, "same", None),
+            pair_body,
+            make_call_rel_item(6, "ret__ABS", &[("Ra", 4), ("Ra_offset", 0x20)], None, "same", None),
+            make_call_rel_item(7, "ret__REL", &[("Ra", 8)], Some(0), "same", None),
+        ];
+        let mut fd = empty_func_data(items.len());
+        // Populate sm_75 words for `callee_returns_through_lepc` on the pair callee (5..7) and `lepc_`.
+        fd.src[1] = dec75.decode(items[1].word).unwrap();
+        fd.src[2] = dec75.decode(items[2].word).unwrap();
+        fd.src[5] = dec75.decode(items[5].word).unwrap();
+        fd.src[6] = dec75.decode(items[6].word).unwrap();
+        fd.src[7] = dec75.decode(items[7].word).unwrap();
+        (items, fd)
+    };
+
+    let (mut ok, fd_ok) = make_prog(false);
+    let (_, pairs) = super::return_addr::return_addresses(&mut ok, &[0x50, 0x70], &fd_ok).unwrap();
+    assert_eq!(ok[0].fix, Some(0x40));
+    assert_eq!(pairs, vec![(0x10, 0x20)]);
+
+    let (mut bad, fd_bad) = make_prog(true);
+    assert!(super::return_addr::return_addresses(&mut bad, &[0x50, 0x70], &fd_bad).is_err());
 }

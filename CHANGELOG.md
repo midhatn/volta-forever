@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+### Added
+
+- `CALL.REL` return-address resolution across control flow (`crates/vf-sass/src/translate/return_addr.rs`, `reference/translate.py`): keeps the `LEPC`+`CALL.REL` pair pre-pass and preserves the straight-line single-`MOV` fast path first (0 byte diffs on every function `0.1.7` translates across 546 cubins × 9 settings: 4,869 of 4,914 runs byte-identical, 18 newly translated functions gained across all 9 settings — 9 in PyTorch `0266.sm_75.cubin` `max_unpooling3d_forward_kernel`, 6 in PyTorch `0316.sm_75.cubin` `sbtopk::gatherTopK`, 1 in PyTorch `0393.sm_75.cubin` `SparseGemmWithEpilogueVisitor`, 1 in Strata `0039.sm_75.cubin`, and `k_call_rel_collision` — 0 regressions), falling back to CFG reaching-definition analysis across branches, convergence barriers (`BSSY`/`BREAK`), and `room` brackets, with 2-pass callee `RET.REL` / backward-liveness / union-join escape analysis (handling intervening `LEPC` pairs) and caller forward may-taint + interprocedural `RET` return-escape checks so colliding data `MOV`s stay untouched and ambiguous/escaping cases refuse cleanly.
+- Independent `CALL.REL` return-address and non-return `MOV R, imm` preservation check (`call_rel_mov_checks` in `reference/validate.py`, 0 problems across 853,743 instructions in the gained cubins and `k_lepc`) plus `stale_ret` and `data_mov_fixed` controls (`reference/controls.py`, 142 controls total, 0 holes in `tests/sass/controls.sh`; `data_mov_fixed` passed with 0 problems on `0.1.7`'s validator and triggers 1 problem now on `k_call_rel_mov.sm75.cubin`), 13 Rust `call_rel_*` unit tests (`cargo test --workspace`), and V100 correctness test `tests/kernels/translate/k_call_rel_mov.cu` (`translated-k_call_rel_mov`, `tests/gpu/run.sh 0` 242 cases, `VF_CAPABILITY=8.0 tests/gpu/run.sh 0`, and `tests/gpu/multi-gpu.sh` 7/7 passing; `fuzz.py -n 20000` 19,968 mutants with 0 diffs; 100% Rust/Python `compare.sh` parity across 36 checked-in, 456 PyTorch, and 52 Strata cubins).
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

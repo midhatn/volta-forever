@@ -67,6 +67,8 @@ pub(super) struct FuncData {
     pub(super) product_count: u32,
     /// A symbol of another function points into it: it can be entered elsewhere than at its start.
     pub(super) entered_inside: bool,
+    /// Nonzero section offsets where global function symbols enter this `.text` section.
+    pub(super) entered_at: Vec<u64>,
     pub(super) ampere: bool,
     pub(super) ampere_ops: HashMap<usize, super::ampere::Operation>,
 }
@@ -224,6 +226,7 @@ pub(super) fn parse_function(
         needs_lane,
         product_count,
         entered_inside: false,
+        entered_at: Vec::new(),
         ampere: false,
         ampere_ops: HashMap::new(),
     })

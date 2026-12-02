@@ -73,8 +73,16 @@ cannot follow on the way. Such a pair stays adjacent in the result, the `LEPC` a
 `LEPC` immediately before a direct call that is not such a pair is a problem in a translated
 function (but where a call through a register follows within 15 instructions: its return address
 is the `LEPC`'s plus two numbers, checked with such calls). And a direct call that is not such a
-pair, when the instruction after it moved, must have a `MOV` of its return address that says
-where it is now; none, or one left as it was, is a problem. (Until 2026-11-27 the validator ended
+pair must satisfy either the straight-line single-`MOV` rule (matching `0.1.7`) or
+an independent forward reaching-definition and two-pass callee/taint check
+(`call_rel_mov_checks`, seeded with `{'ENTRY'}` from entry points and call
+targets across branches, convergence barriers, `room` brackets, and intervening
+`LEPC` pairs) proving that every reaching `MOV R, imm` holds the new address of
+the instruction after the call (`new_of[back]`); missing or stale return
+addresses, escaping definitions, and any `MOV R, imm` in a `same` instruction
+whose immediate changed outside proved return-address definitions and
+`LEPC`+`IADD3` indirect-call pairs are problems (`stale_ret` and
+`data_mov_fixed`, section 3). (Until 2026-11-27 the validator ended
 its walk of a callee at every return, took a `LEPC` beside a call that it did not find a pair
 for as an ordinary call's, and read a `MOV` of a return address left as it was as `same`: the
 translations of the pull request's earlier heads that took a pair where the callee breaks it
@@ -494,7 +502,7 @@ with the next instruction waiting, and the distances between the steps and after
 ## 3. Controls
 
 A check that never objects proves nothing. `reference/controls.py` makes the reference translator
-wrong on purpose, one way at a time, and counts what the validator finds in the result: 140
+wrong on purpose, one way at a time, and counts what the validator finds in the result: 142
 controls, each described at the head of that file. A control that changes translations and meets
 no objection anywhere is a hole in the validator, or a control that tests nothing.
 
@@ -573,6 +581,8 @@ and the validator now to the same 2,339. (It also objected to the four translati
 in the pass of companions, whose companions it did not know: "not a way of rewriting that this
 checks".)
 
+Two further controls verify CFG `CALL.REL` return-address checking and non-return `MOV` preservation: `stale_ret` keeps the original offset on a proved return-address `MOV R, imm` whose target shifts, and `data_mov_fixed` shifts an unproved (data-constant) `MOV R, imm` by `+0x10`. In `tests/sass/controls.sh` across the 31 checked-in cubins (142 controls total: 104 objected to, 0 holes, 0 as-it-is problems), `stale_ret` changed 4 cubins and was objected to in all 4, and `data_mov_fixed` changed `k_call_rel_mov.sm75.cubin` and was objected to there (1 problem, whereas `0.1.7`'s validator exited with 0 problems). On targeted runs over the 5 cubins with newly gained `CALL.REL` functions (`k_call_rel_mov`, PyTorch `0266`, `0316`, `0393`, and Strata `0039`), `stale_ret` changed and was objected to in all 5 (problems: 1, 18, 182, 24, 194) and `data_mov_fixed` changed and was objected to in all 4 where an unproved constant could shift (problems: 1, 9, 72, 111; `0393` unchanged).
+
 A control may change a translation that stays right, and is then rightly not objected to there:
 `alive_home` moves every home to the next register, which may be free too; `short_home` leaves
 out of a declared life an instruction where, by the validator's own lives, the uniform register
@@ -607,7 +617,7 @@ many cubins the control changed the translation and in how many of those the val
 (`summary.tsv` of the run has the first objection to each, which is not always the one the
 control was written for: a fault often breaks more than one rule.)
 
-**The map, predicates, waits, matrix sequences (38)**
+**The map, predicates, waits, matrix sequences (40)**
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
@@ -619,6 +629,8 @@ control was written for: a fault often breaks more than one rule.)
 | `late_rule_nowait` | The instruction after a late writer (`MIO_FAST` or `MIO_SLOW`) that a rule makes of an instruction that writes at a fixed latency and names no write scoreboard (`FLO` of `UFLO`) does not wait for it (pull request #22) | default: 16 of 16, and the same at `VF_BORROW` 1, 3 and 8: the two `k_uflo` cubins and the 14 cubins of the held-out corpus where the pull request translates `UFLO` (2026-11-30) |
 | `close` | A wait comes one cycle after the instruction that names its scoreboard | default: 35 of 35 |
 | `returns` | A number that makes a return address is off by one instruction | default: 22 of 22 |
+| `stale_ret` | One `CALL.REL` return-address `MOV` whose target shifts keeps its old offset | checked-in (31 cubins): default 4 of 4; targeted gained cubins: 5 of 5 |
+| `data_mov_fixed` | One non-return-address `MOV` immediate matching a shifted code offset is rewritten to the new offset | checked-in (31 cubins): default 1 of 1; targeted gained cubins: 4 of 4 (`0393` unchanged) |
 | `waitless` | What an instruction waited for, the first instruction of what it became does not wait for (ULDC lost its wait that way until a review found it) | default: 35 of 35 |
 | `unlisted` | The translation as it is, and a map that leaves out one instruction of each function (what the map does not have, the check did not look at) | default: 38 of 38 |
 | `swapped` | Two instructions of the result that follow each other are exchanged, and the map says so: each is what the map says, in another order | default: 38 of 38 |
@@ -1016,11 +1028,13 @@ layer, and each kernel must give what the sm_70 build gives on the same inputs. 
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
 
-Fourteen source files, 74 kernels: all the same as their native builds. They cover uniform
-registers and predicates, calls, loops, minima and maxima, jump tables, memory instructions,
-conversions, instructions on uniform registers under a guard, `UIMAD` with an immediate and
-`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), `UFLO` (`k_uflo.cu`), and loads with a
-cache hint (`k_hints.cu`, also against what the CPU computes), one kind of rewriting each.
+Fifteen source files, 76 kernels: all the same as their native builds. They cover uniform
+registers and predicates, calls, `CALL.REL` return-address resolution across branches,
+convergence barriers, and colliding data constants (`k_call_rel_mov.cu`), loops, minima and
+maxima, jump tables, memory instructions, conversions, instructions on uniform registers under a
+guard, `UIMAD` with an immediate and `UIMAD.WIDE` (`k_uimad.cu`, since pull request #15),
+`UFLO` (`k_uflo.cu`), and loads with a cache hint (`k_hints.cu`, also against what the CPU
+computes), one kind of rewriting each.
 (`k_fence.cu`, a comparison of doubles read by a branch behind a fence, is there for the
 validator and its controls, section 8; the suite does not run it.)
 
